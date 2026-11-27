@@ -25,6 +25,26 @@ const SETTINGS_FILE: &str = "gui.toml";
 const GOTEK_INSPECTION_DEBOUNCE: Duration = Duration::from_millis(250);
 const GOTEK_INSPECTION_POLL: Duration = Duration::from_millis(40);
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Density {
+    Compact,
+    #[default]
+    Comfortable,
+    Spacious,
+}
+
+impl Density {
+    const ALL: [Self; 3] = [Self::Compact, Self::Comfortable, Self::Spacious];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Comfortable => "Comfortable",
+            Self::Spacious => "Spacious",
+        }
+    }
+}
+
 enum UpdateMessage {
     Checked(Result<Option<UpdateInfo>, String>),
     Prepared(Result<PreparedUpdate, String>),
@@ -137,6 +157,9 @@ struct Designer1App {
     show_jumps: bool,
     path_zoom: f32,
     path_pan: Vec2,
+    stitch_ends: Vec<usize>,
+    visible_stitches: usize,
+    density: Density,
     show_mhv_preview: bool,
     show_color_debug: bool,
     dark_mode: bool,
@@ -185,6 +208,9 @@ impl Default for Designer1App {
             show_jumps: true,
             path_zoom: 1.0,
             path_pan: Vec2::ZERO,
+            stitch_ends: Vec::new(),
+            visible_stitches: 0,
+            density: Density::default(),
             show_mhv_preview: false,
             show_color_debug: false,
             dark_mode: true,
@@ -219,14 +245,18 @@ impl eframe::App for Designer1App {
         self.update_gotek_slot_inspection(&ctx);
         self.poll_app_update(&ctx);
         egui::Panel::top("top_bar").show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Designer 1 SHV Converter");
-                ui.separator();
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Open JSON…").clicked() {
                     self.pick_and_load_json();
                 }
                 if ui.button("Open Folder…").clicked() {
                     self.pick_and_load_folder();
+                }
+                if ui
+                    .add_enabled(self.disk_root.is_some(), egui::Button::new("Reload Folder"))
+                    .clicked()
+                {
+                    self.rebuild_current();
                 }
                 if ui.button("Rebuild").clicked() {
                     self.rebuild_current();
@@ -255,14 +285,23 @@ impl eframe::App for Designer1App {
                 {
                     self.show_mhv_preview = true;
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if self.dark_mode {
-                        "☀ Light"
-                    } else {
-                        "🌙 Dark"
-                    };
-                    if ui.button(label).clicked() {
-                        self.dark_mode = !self.dark_mode;
+                ui.menu_button("Settings", |ui| {
+                    ui.label("Interface density");
+                    for density in Density::ALL {
+                        if ui
+                            .selectable_value(&mut self.density, density, density.label())
+                            .changed()
+                        {
+                            self.apply_visuals(ui.ctx());
+                            if let Err(err) = save_density(density) {
+                                self.error =
+                                    Some(format!("Could not save interface density: {err}"));
+                            }
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.checkbox(&mut self.dark_mode, "Dark mode").changed() {
                         self.apply_visuals(ui.ctx());
                     }
                 });
@@ -284,9 +323,12 @@ impl eframe::App for Designer1App {
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
             if let Some(design) = &self.design {
+                let visible_points =
+                    stitch_scrubber(ui, &self.stitch_ends, &mut self.visible_stitches);
                 draw_design_path(
                     ui,
                     design,
+                    visible_points,
                     &mut self.show_cm_grid,
                     &mut self.show_jumps,
                     &mut self.path_zoom,
@@ -303,6 +345,7 @@ impl eframe::App for Designer1App {
 impl Designer1App {
     fn new(ctx: &egui::Context) -> Self {
         let mut app = Self::default();
+        app.density = load_density();
         app.apply_visuals(ctx);
         app.refresh_gotek_devices();
         if let Some(path) = load_last_open_dir().filter(|path| path.is_dir()) {
@@ -313,11 +356,27 @@ impl Designer1App {
     }
 
     fn apply_visuals(&self, ctx: &egui::Context) {
-        if self.dark_mode {
-            ctx.set_visuals(egui::Visuals::dark());
+        let (font_size, height, padding, spacing) = match self.density {
+            Density::Compact => (13.0, 18.0, Vec2::new(4.0, 1.0), Vec2::new(8.0, 3.0)),
+            Density::Comfortable => (15.0, 26.0, Vec2::new(8.0, 4.0), Vec2::new(9.0, 5.0)),
+            Density::Spacious => (17.0, 32.0, Vec2::new(10.0, 5.0), Vec2::new(11.0, 7.0)),
+        };
+        let visuals = if self.dark_mode {
+            egui::Visuals::dark()
         } else {
-            ctx.set_visuals(egui::Visuals::light());
-        }
+            egui::Visuals::light()
+        };
+        ctx.set_visuals(visuals);
+        ctx.global_style_mut(|style| {
+            for text_style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                if let Some(font) = style.text_styles.get_mut(&text_style) {
+                    font.size = font_size;
+                }
+            }
+            style.spacing.interact_size.y = height;
+            style.spacing.button_padding = padding;
+            style.spacing.item_spacing = spacing;
+        });
     }
 
     fn pick_and_load_json(&mut self) {
@@ -366,11 +425,21 @@ impl Designer1App {
 
     fn rebuild_current(&mut self) {
         self.error = None;
-        if let (Some(root), Some(idx)) = (self.disk_root.clone(), self.selected_disk_index) {
+        if let Some(root) = self.disk_root.clone() {
+            let source = self
+                .selected_disk_index
+                .and_then(|index| self.disk_designs.get(index))
+                .map(|item| &item.source);
             match load_disk_designs(&root, &self.disk_options()) {
                 Ok(designs) => {
+                    let index = source
+                        .and_then(|source| designs.iter().position(|item| &item.source == source))
+                        .unwrap_or(0);
                     self.disk_designs = designs;
-                    self.select_disk_design(idx.min(self.disk_designs.len().saturating_sub(1)));
+                    self.select_disk_design(index);
+                    if self.error.is_none() {
+                        self.status = format!("Loaded {} disk design(s).", self.disk_designs.len());
+                    }
                 }
                 Err(err) => {
                     self.error = Some(err.to_string());
@@ -467,6 +536,8 @@ impl Designer1App {
         let preview =
             shv[report.preview_offset..report.preview_offset + report.preview_length].to_vec();
 
+        self.stitch_ends = stitch_ends(&design);
+        self.visible_stitches = self.stitch_ends.len();
         self.design = Some(design);
         self.shv_bytes = Some(shv);
         self.report = Some(report);
@@ -1778,9 +1849,82 @@ fn temp_gotek_image_path(slot: u16) -> PathBuf {
     ))
 }
 
+fn load_density() -> Density {
+    settings_path()
+        .and_then(|path| fs::read_to_string(path.with_file_name("density")).ok())
+        .and_then(|value| {
+            Density::ALL
+                .into_iter()
+                .find(|density| density.label() == value.trim())
+        })
+        .unwrap_or_default()
+}
+
+fn save_density(density: Density) -> std::io::Result<()> {
+    if let Some(path) = settings_path() {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path.with_file_name("density"), density.label())?;
+    }
+    Ok(())
+}
+
+fn stitch_ends(design: &Design) -> Vec<usize> {
+    design
+        .points
+        .iter()
+        .enumerate()
+        .take_while(|(_, point)| point.command != StitchCommand::End)
+        .filter(|(_, point)| point.command == StitchCommand::Stitch)
+        .map(|(index, _)| index + 1)
+        .collect()
+}
+
+fn stitch_scrubber(ui: &mut egui::Ui, stitch_ends: &[usize], visible: &mut usize) -> usize {
+    let total = stitch_ends.len();
+    if total > 0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Stitch");
+            if ui
+                .add_enabled(*visible > 0, egui::Button::new("Start"))
+                .clicked()
+            {
+                *visible = 0;
+            }
+            if ui
+                .add_enabled(*visible > 0, egui::Button::new("−1"))
+                .clicked()
+            {
+                *visible -= 1;
+            }
+            ui.add(egui::Slider::new(visible, 0..=total).smart_aim(false));
+            ui.label(format!("/ {total}"));
+            if ui
+                .add_enabled(*visible < total, egui::Button::new("+1"))
+                .clicked()
+            {
+                *visible += 1;
+            }
+            if ui
+                .add_enabled(*visible < total, egui::Button::new("End"))
+                .clicked()
+            {
+                *visible = total;
+            }
+        });
+    }
+    if *visible == total {
+        usize::MAX
+    } else {
+        visible.checked_sub(1).map_or(0, |index| stitch_ends[index])
+    }
+}
+
 fn draw_design_path(
     ui: &mut egui::Ui,
     design: &Design,
+    visible_points: usize,
     show_cm_grid: &mut bool,
     show_jumps: &mut bool,
     zoom: &mut f32,
@@ -1869,7 +2013,7 @@ fn draw_design_path(
     let mut prev: Option<Pos2> = None;
     let mut thread_index = 0usize;
     let mut current_color = thread_color(design, thread_index);
-    for p in &design.points {
+    for p in design.points.iter().take(visible_points) {
         match &p.command {
             StitchCommand::End => break,
             StitchCommand::Jump | StitchCommand::Trim => {
@@ -2108,6 +2252,25 @@ fn decode_4bpp_preview(preview_bytes: &[u8], width: usize, height: usize) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrubber_counts_only_stitches_before_end() {
+        use StitchCommand::*;
+        let design = Design {
+            name: String::new(),
+            threads: Vec::new(),
+            points: [Jump, Stitch, Trim, ColorChange, Stitch, End, Stitch]
+                .into_iter()
+                .map(|command| crate::model::StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command,
+                })
+                .collect(),
+        };
+
+        assert_eq!(stitch_ends(&design), [2, 5]);
+    }
 
     #[test]
     fn toml_path_string_round_trips_quotes_and_backslashes() {
