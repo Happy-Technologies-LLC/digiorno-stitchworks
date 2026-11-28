@@ -28,6 +28,7 @@ impl Default for ShvOptions {
 
 #[derive(Debug, Clone)]
 struct Segment {
+    thread_index: usize,
     color_index: u8,
     start_x_raw: i32,
     start_y_raw: i32,
@@ -93,6 +94,13 @@ struct Event {
 }
 
 pub fn build_shv(design: &Design, options: &ShvOptions) -> Result<Vec<u8>> {
+    build_shv_with_threads(design, options).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn build_shv_with_threads(
+    design: &Design,
+    options: &ShvOptions,
+) -> Result<(Vec<u8>, Vec<usize>)> {
     let name = options.name.as_deref().unwrap_or(&design.name);
     let name_bytes = safe_ascii_name(name, 32)?;
     let (segments, event_positions_cart) = build_segments(design)?;
@@ -154,7 +162,13 @@ pub fn build_shv(design: &Design, options: &ShvOptions) -> Result<Vec<u8>> {
     }
 
     out.extend_from_slice(&stitch_stream);
-    Ok(out)
+    Ok((
+        out,
+        segments
+            .iter()
+            .map(|segment| segment.thread_index)
+            .collect(),
+    ))
 }
 
 fn build_segments(design: &Design) -> Result<(Vec<Segment>, Vec<(i32, i32)>)> {
@@ -254,6 +268,7 @@ fn new_segment(design: &Design, thread_index: usize, x_raw: i32, y_raw: i32) -> 
         .get(thread_index)
         .or_else(|| design.threads.first());
     Segment {
+        thread_index,
         color_index: thread
             .map(thread_to_color_index)
             .unwrap_or(DEFAULT_BLACK_COLOR_INDEX),
@@ -698,7 +713,20 @@ pub fn stitch_points_from_shv(blob: &[u8]) -> Result<Vec<(i32, i32, bool)>> {
 /// Decode a generated or compatible SHV file back into a [`Design`] and readback report.
 pub fn design_from_shv(blob: &[u8]) -> Result<(Design, ShvReadbackReport)> {
     let report = parse_generated_shv(blob)?;
+    let (design, _) = decode_stitch_path(blob, &report);
+    Ok((design, report))
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShvStep {
+    pub record_number: usize,
+    pub point_end: usize,
+}
+
+pub(crate) fn decode_stitch_path(
+    blob: &[u8],
+    report: &ShvReadbackReport,
+) -> (Design, Vec<ShvStep>) {
     let mut threads = Vec::with_capacity(report.color_rows.len());
     for row in &report.color_rows {
         let shv_color = shv_color_by_index(row.color_index).unwrap_or(SHV_BLACK);
@@ -727,6 +755,7 @@ pub fn design_from_shv(blob: &[u8]) -> Result<(Design, ShvReadbackReport)> {
     let stitch_stream = &blob[report.stitch_offset..];
     let records: Vec<&[u8]> = stitch_stream.chunks_exact(2).collect();
     let mut points = Vec::with_capacity(records.len() + 1);
+    let mut steps = Vec::with_capacity(records.len());
     let mut i = 0usize;
     let mut x_raw = 0i32;
     let mut y_raw = 0i32;
@@ -788,6 +817,10 @@ pub fn design_from_shv(blob: &[u8]) -> Result<(Design, ShvReadbackReport)> {
             1
         };
 
+        steps.push(ShvStep {
+            record_number: i + 1,
+            point_end: points.len(),
+        });
         i += consumed;
         seg_records_remaining = seg_records_remaining.saturating_sub(consumed);
     }
@@ -803,7 +836,7 @@ pub fn design_from_shv(blob: &[u8]) -> Result<(Design, ShvReadbackReport)> {
         threads,
         points,
     };
-    Ok((design, report))
+    (design, steps)
 }
 
 #[cfg(test)]
@@ -1000,6 +1033,26 @@ mod tests {
 
         let blob = build_shv(&design, &ShvOptions::default()).unwrap();
         let report = validate_generated_shv(&blob).unwrap();
+
+        let (decoded, steps) = decode_stitch_path(&blob, &report);
+        let transition: Vec<_> = steps[3..7]
+            .iter()
+            .map(|step| {
+                (
+                    step.record_number,
+                    &decoded.points[step.point_end - 1].command,
+                )
+            })
+            .collect();
+        assert_eq!(
+            transition,
+            [
+                (7, &StitchCommand::Stitch),
+                (8, &StitchCommand::Trim),
+                (9, &StitchCommand::Jump),
+                (13, &StitchCommand::Stitch),
+            ]
+        );
 
         assert_eq!(report.command_counts.get("80 03"), Some(&4));
         assert_eq!(report.command_counts.get("80 01"), Some(&4));

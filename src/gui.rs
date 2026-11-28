@@ -11,7 +11,8 @@ use crate::inkstitch::{LoadOptions, load_inkstitch_json_file};
 use crate::model::{Design, DesignStats, InputYAxis, SignatureMode, StitchCommand};
 use crate::preview::{DESIGNER1_PALETTE, design_path_svg, quantized_thread_index};
 use crate::shv::{
-    ShvOptions, ShvReadbackReport, build_shv, design_from_shv, validate_generated_shv,
+    ShvOptions, ShvReadbackReport, ShvStep, build_shv_with_threads, decode_stitch_path,
+    parse_generated_shv, validate_generated_shv,
 };
 use crate::updater::{self, PreparedUpdate, UpdateInfo};
 use eframe::egui;
@@ -328,7 +329,9 @@ struct Designer1App {
     hoop_preset: HoopPreset,
     solo_thread: Option<usize>,
     stitch_scrub_pct: f64,
-    stitch_ends: Vec<usize>,
+    stitch_steps: Vec<ShvStep>,
+    canvas_design: Option<Design>,
+    canvas_thread_indices: Vec<usize>,
     visible_stitches: usize,
     stitch_playing: bool,
     last_play_tick: Option<Instant>,
@@ -400,7 +403,9 @@ impl Default for Designer1App {
             hoop_preset: HoopPreset::Standard100,
             solo_thread: None,
             stitch_scrub_pct: 100.0,
-            stitch_ends: Vec::new(),
+            stitch_steps: Vec::new(),
+            canvas_design: None,
+            canvas_thread_indices: Vec::new(),
             visible_stitches: 0,
             stitch_playing: false,
             last_play_tick: None,
@@ -730,7 +735,7 @@ impl Designer1App {
             self.stitch_playing = false;
             self.last_play_tick = None;
         } else {
-            let total = self.stitch_ends.len();
+            let total = self.stitch_steps.len();
             if total == 0 {
                 return;
             }
@@ -756,7 +761,7 @@ impl Designer1App {
         self.last_play_tick = Some(now);
         self.stitch_scrub_pct = (self.stitch_scrub_pct + dt * 22.0).min(100.0);
         self.visible_stitches =
-            (self.stitch_scrub_pct / 100.0 * self.stitch_ends.len() as f64).round() as usize;
+            (self.stitch_scrub_pct / 100.0 * self.stitch_steps.len() as f64).round() as usize;
         if self.stitch_scrub_pct >= 100.0 {
             self.stitch_playing = false;
             self.last_play_tick = None;
@@ -2099,7 +2104,7 @@ impl Designer1App {
     }
 
     fn show_central_canvas(&mut self, ui: &mut egui::Ui) {
-        if let Some(design) = &self.design {
+        if let (Some(design), Some(canvas_design)) = (&self.design, &self.canvas_design) {
             let stats = design.stats();
             let estimated_seconds = design.stitch_metrics().total_seconds;
             let slot_tag = self.active_slot_badge();
@@ -2112,19 +2117,20 @@ impl Designer1App {
                 hoop_preset: self.hoop_preset,
                 preview_4bpp_colors: self.preview_4bpp_colors,
                 solo_thread: self.solo_thread,
+                thread_indices: &self.canvas_thread_indices,
                 show_scrubber,
             };
             let mut action = CanvasAction::default();
             draw_design_path(
                 ui,
-                design,
+                canvas_design,
                 &canvas_state,
                 &mut self.show_cm_grid,
                 &mut self.show_jumps,
                 &mut self.preview_4bpp_colors,
                 &mut self.canvas_backdrop,
                 &mut self.hoop_preset,
-                &self.stitch_ends,
+                &self.stitch_steps,
                 &mut self.visible_stitches,
                 &mut self.stitch_playing,
                 &mut self.path_zoom,
@@ -2258,8 +2264,9 @@ impl Designer1App {
                 return;
             }
         };
-        match design_from_shv(&bytes) {
-            Ok((design, report)) => {
+        match parse_generated_shv(&bytes) {
+            Ok(report) => {
+                let (design, steps) = decode_stitch_path(&bytes, &report);
                 self.remember_open_dir(path.parent().unwrap_or(&path));
                 let preview = bytes
                     [report.preview_offset..report.preview_offset + report.preview_length]
@@ -2270,8 +2277,10 @@ impl Designer1App {
                 self.disk_designs.clear();
                 self.selected_disk_index = None;
                 self.name_override = design.name.clone();
-                self.stitch_ends = stitch_ends(&design);
-                self.visible_stitches = self.stitch_ends.len();
+                self.stitch_steps = steps;
+                self.canvas_design = Some(design.clone());
+                self.canvas_thread_indices = (0..design.threads.len()).collect();
+                self.visible_stitches = self.stitch_steps.len();
                 self.design = Some(design);
                 self.shv_bytes = Some(bytes);
                 self.report = Some(report);
@@ -2301,6 +2310,7 @@ impl Designer1App {
         self.disk_designs.clear();
         self.selected_disk_index = None;
         self.design = None;
+        self.canvas_design = None;
         self.shv_bytes = None;
         self.report = None;
         self.preview_bytes = None;
@@ -2398,6 +2408,7 @@ impl Designer1App {
                     self.error = Some(err.to_string());
                     self.status = "Rebuild failed.".to_owned();
                     self.design = None;
+                    self.canvas_design = None;
                     self.shv_bytes = None;
                     self.report = None;
                     self.preview_bytes = None;
@@ -2572,13 +2583,25 @@ impl Designer1App {
             name: None,
             signature: self.signature,
         };
-        let shv = build_shv(&design, &options)?;
+        let (shv, thread_indices) = build_shv_with_threads(&design, &options)?;
         let report = validate_generated_shv(&shv)?;
         let preview =
             shv[report.preview_offset..report.preview_offset + report.preview_length].to_vec();
 
-        self.stitch_ends = stitch_ends(&design);
-        self.visible_stitches = self.stitch_ends.len();
+        let (mut canvas_design, steps) = decode_stitch_path(&shv, &report);
+        for (thread, source_index) in canvas_design
+            .threads
+            .iter_mut()
+            .zip(thread_indices.iter().copied())
+        {
+            if let Some(source) = design.threads.get(source_index) {
+                *thread = source.clone();
+            }
+        }
+        self.canvas_design = Some(canvas_design);
+        self.canvas_thread_indices = thread_indices;
+        self.stitch_steps = steps;
+        self.visible_stitches = self.stitch_steps.len();
         self.design = Some(design);
         self.shv_bytes = Some(shv);
         self.report = Some(report);
@@ -3624,21 +3647,11 @@ fn save_density(density: Density) -> std::io::Result<()> {
     Ok(())
 }
 
-fn stitch_ends(design: &Design) -> Vec<usize> {
-    design
-        .points
-        .iter()
-        .enumerate()
-        .take_while(|(_, point)| point.command != StitchCommand::End)
-        .filter(|(_, point)| point.command == StitchCommand::Stitch)
-        .map(|(index, _)| index + 1)
-        .collect()
-}
-
-fn stitch_scrubber(ui: &mut egui::Ui, total: usize, visible: &mut usize) {
+fn stitch_scrubber(ui: &mut egui::Ui, steps: &[ShvStep], visible: &mut usize) {
+    let total = steps.len();
     if total > 0 {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Stitch");
+            ui.label("Machine stitch");
             if ui
                 .add_enabled(*visible > 0, egui::Button::new("Start"))
                 .clicked()
@@ -3646,15 +3659,29 @@ fn stitch_scrubber(ui: &mut egui::Ui, total: usize, visible: &mut usize) {
                 *visible = 0;
             }
             if ui
-                .add_enabled(*visible > 0, egui::Button::new("−1"))
+                .add_enabled(*visible > 0, egui::Button::new("Previous"))
                 .clicked()
             {
                 *visible -= 1;
             }
-            ui.add(egui::Slider::new(visible, 0..=total).smart_aim(false));
-            ui.label(format!("/ {total}"));
+            let last_record = steps[total - 1].record_number;
+            ui.add(
+                egui::Slider::new(visible, 0..=total)
+                    .smart_aim(false)
+                    .custom_formatter(|value, _| {
+                        (value as usize)
+                            .checked_sub(1)
+                            .map_or(0, |i| steps[i].record_number)
+                            .to_string()
+                    })
+                    .custom_parser(|value| {
+                        let record = value.trim().parse::<usize>().ok()?;
+                        Some(steps.partition_point(|step| step.record_number <= record) as f64)
+                    }),
+            );
+            ui.label(format!("/ {last_record}"));
             if ui
-                .add_enabled(*visible < total, egui::Button::new("+1"))
+                .add_enabled(*visible < total, egui::Button::new("Next"))
                 .clicked()
             {
                 *visible += 1;
@@ -3792,6 +3819,7 @@ struct CanvasViewParams<'a> {
     hoop_preset: HoopPreset,
     preview_4bpp_colors: bool,
     solo_thread: Option<usize>,
+    thread_indices: &'a [usize],
     show_scrubber: bool,
 }
 
@@ -3810,7 +3838,7 @@ fn draw_design_path(
     preview_4bpp_colors: &mut bool,
     backdrop: &mut CanvasBackdrop,
     hoop_preset: &mut HoopPreset,
-    stitch_ends: &[usize],
+    stitch_steps: &[ShvStep],
     visible_stitches: &mut usize,
     stitch_playing: &mut bool,
     zoom: &mut f32,
@@ -3911,22 +3939,27 @@ fn draw_design_path(
         draw_dashed_rect(&painter, hoop_rect, Stroke::new(1.75_f32, hoop_color));
     }
 
-    let visible_points = if *visible_stitches == stitch_ends.len() {
+    let visible_points = if *visible_stitches == stitch_steps.len() {
         usize::MAX
     } else {
         visible_stitches
             .checked_sub(1)
-            .map_or(0, |index| stitch_ends[index])
+            .map_or(0, |index| stitch_steps[index].point_end)
     };
     let mut needle_pos: Option<Pos2> = None;
 
     let mut prev: Option<Pos2> = None;
     let mut thread_index = 0usize;
+    let thread_dimmed = |thread_index| {
+        params
+            .solo_thread
+            .is_some_and(|solo| params.thread_indices.get(thread_index) != Some(&solo))
+    };
     let mut current_color = effective_canvas_thread_color(
         design,
         thread_index,
         params.preview_4bpp_colors,
-        params.solo_thread,
+        thread_dimmed(thread_index),
     );
 
     for p in design.points.iter().take(visible_points) {
@@ -3936,11 +3969,7 @@ fn draw_design_path(
                 let pos = map(p.x, p.y);
                 needle_pos = Some(pos);
                 if *show_jumps {
-                    let jump_alpha = if params.solo_thread.is_some_and(|s| s != thread_index) {
-                        70
-                    } else {
-                        220
-                    };
+                    let jump_alpha = if thread_dimmed(thread_index) { 70 } else { 220 };
                     let jump_col = Color32::from_rgba_unmultiplied(210, 42, 42, jump_alpha);
                     if let Some(prev_pos) = prev {
                         draw_dotted_line(&painter, prev_pos, pos, Stroke::new(1.0_f32, jump_col));
@@ -3965,7 +3994,7 @@ fn draw_design_path(
                     design,
                     thread_index,
                     params.preview_4bpp_colors,
-                    params.solo_thread,
+                    thread_dimmed(thread_index),
                 );
                 prev = None;
             }
@@ -3975,7 +4004,7 @@ fn draw_design_path(
         }
     }
 
-    if *visible_stitches < stitch_ends.len()
+    if *visible_stitches < stitch_steps.len()
         && let Some(pos) = needle_pos
     {
         let needle_color = Color32::from_rgb(245, 158, 11);
@@ -4141,7 +4170,7 @@ fn draw_design_path(
                                 action.toggle_play = true;
                             }
                             let before = *visible_stitches;
-                            stitch_scrubber(ui, stitch_ends.len(), visible_stitches);
+                            stitch_scrubber(ui, stitch_steps, visible_stitches);
                             if *visible_stitches != before {
                                 *stitch_playing = false;
                                 ui.ctx().request_repaint();
@@ -4165,14 +4194,14 @@ fn effective_canvas_thread_color(
     design: &Design,
     thread_index: usize,
     use_4bpp: bool,
-    solo_thread: Option<usize>,
+    dimmed: bool,
 ) -> Color32 {
     let base = if use_4bpp {
         mhv_preview_color(quantized_thread_index(design, thread_index))
     } else {
         thread_color(design, thread_index)
     };
-    if solo_thread.is_some_and(|solo| solo != thread_index) {
+    if dimmed {
         Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 38)
     } else {
         base
@@ -4306,25 +4335,6 @@ fn decode_4bpp_preview(preview_bytes: &[u8], width: usize, height: usize) -> Vec
 mod tests {
     use super::*;
     use crate::model::{StitchPoint, Thread};
-
-    #[test]
-    fn scrubber_counts_only_stitches_before_end() {
-        use StitchCommand::*;
-        let design = Design {
-            name: String::new(),
-            threads: Vec::new(),
-            points: [Jump, Stitch, Trim, ColorChange, Stitch, End, Stitch]
-                .into_iter()
-                .map(|command| crate::model::StitchPoint {
-                    x: 0,
-                    y: 0,
-                    command,
-                })
-                .collect(),
-        };
-
-        assert_eq!(stitch_ends(&design), [2, 5]);
-    }
 
     #[test]
     fn toml_path_string_round_trips_quotes_and_backslashes() {
