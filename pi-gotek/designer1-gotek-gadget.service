@@ -1,0 +1,16 @@
+[Unit]
+Description=Designer 1 Gotek USB mass-storage emulation
+Documentation=https://github.com/Jcd1230/digiorno-stitchworks
+After=local-fs.target systemd-modules-load.service
+ConditionPathExists=/var/lib/designer1-gotek/bank.img
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/designer1-gotek-gadget start
+ExecStop=/usr/local/sbin/designer1-gotek-gadget stop
+TimeoutStartSec=30
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,5 @@
-use crate::model::{Design, SignatureMode, StitchCommand, Thread};
+use crate::color::{SHV_BLACK, shv_color_by_index};
+use crate::model::{Design, SignatureMode, StitchCommand, StitchPoint, Thread};
 use crate::preview::render_preview_4bpp_auto;
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -8,8 +9,7 @@ pub const OFFICIAL_NOTICE: &[u8; 86] =
     b"Embroidery disk created using software licensed from Viking Sewing Machines AB, Sweden";
 pub const ZERO_NOTICE: &[u8; 86] = &[0u8; 86];
 pub const SUMMARY_CONSTANTS: [u8; 6] = [0xc4, 0x28, 0x00, 0x30, 0x00, 0x00];
-pub const DEFAULT_BLACK_COLOR_INDEX: u8 = 7;
-pub const DEFAULT_OTHER_COLOR_INDEX: u8 = 0;
+pub const DEFAULT_BLACK_COLOR_INDEX: u8 = SHV_BLACK.index;
 
 #[derive(Debug, Clone)]
 pub struct ShvOptions {
@@ -45,6 +45,7 @@ impl Segment {
 pub struct ShvColorRowReport {
     pub records: u32,
     pub color_index: u8,
+    pub color_name: String,
     pub start_x_raw: i16,
     pub start_y_raw: i16,
     pub raw_hex: String,
@@ -160,30 +161,69 @@ fn build_segments(design: &Design) -> Result<(Vec<Segment>, Vec<(i32, i32)>)> {
     let mut thread_index = 0usize;
     let mut x_raw = 0i32;
     let mut y_raw = 0i32;
+    let mut pending_jump = false;
+    let mut saw_explicit_trim = false;
+    let mut pending_x_raw = 0i32;
+    let mut pending_y_raw = 0i32;
     let mut segments = vec![new_segment(design, thread_index, x_raw, y_raw)];
     let mut event_positions_cart = vec![(0i32, 0i32)];
 
     for p in &design.points {
         let target_x_raw = p.x;
         let target_y_raw = -p.y; // SHV raw stream is +Y down; Design is Cartesian +Y up.
-        let dx_raw = target_x_raw - x_raw;
-        let dy_raw = target_y_raw - y_raw;
 
         match &p.command {
             StitchCommand::End => break,
             StitchCommand::ColorChange | StitchCommand::Stop => {
                 if segments.last().map(|s| s.record_count()).unwrap_or(0) > 0 {
+                    if pending_jump && (pending_x_raw != x_raw || pending_y_raw != y_raw) {
+                        add_trim_jump16(
+                            &mut segments.last_mut().unwrap().records,
+                            pending_x_raw - x_raw,
+                            pending_y_raw - y_raw,
+                        )?;
+                        x_raw = pending_x_raw;
+                        y_raw = pending_y_raw;
+                        event_positions_cart.push((x_raw, -y_raw));
+                    }
+                    pending_jump = false;
+                    saw_explicit_trim = false;
                     thread_index = (thread_index + 1).min(design.threads.len().saturating_sub(1));
                     segments.push(new_segment(design, thread_index, x_raw, y_raw));
                 }
             }
-            StitchCommand::Jump | StitchCommand::Trim => {
-                add_jump16(&mut segments.last_mut().unwrap().records, dx_raw, dy_raw)?;
-                x_raw = target_x_raw;
-                y_raw = target_y_raw;
-                event_positions_cart.push((x_raw, -y_raw));
+            StitchCommand::Jump => {
+                pending_jump = true;
+                pending_x_raw = target_x_raw;
+                pending_y_raw = target_y_raw;
+            }
+            StitchCommand::Trim => {
+                pending_jump = true;
+                saw_explicit_trim = true;
+                pending_x_raw = target_x_raw;
+                pending_y_raw = target_y_raw;
             }
             StitchCommand::Stitch => {
+                if pending_jump {
+                    let jdx = pending_x_raw - x_raw;
+                    let jdy = pending_y_raw - y_raw;
+                    if jdx != 0 || jdy != 0 {
+                        add_trim_jump16(&mut segments.last_mut().unwrap().records, jdx, jdy)?;
+                        x_raw = pending_x_raw;
+                        y_raw = pending_y_raw;
+                        event_positions_cart.push((x_raw, -y_raw));
+                    } else if saw_explicit_trim && segments.last().unwrap().record_count() > 0 {
+                        segments
+                            .last_mut()
+                            .unwrap()
+                            .records
+                            .extend_from_slice(&[0x80, 0x03]);
+                    }
+                    pending_jump = false;
+                    saw_explicit_trim = false;
+                }
+                let dx_raw = target_x_raw - x_raw;
+                let dy_raw = target_y_raw - y_raw;
                 for (sx, sy) in split_stitch_delta(dx_raw, dy_raw) {
                     add_stitch_pair(&mut segments.last_mut().unwrap().records, sx, sy)?;
                     x_raw += sx;
@@ -197,7 +237,7 @@ fn build_segments(design: &Design) -> Result<(Vec<Segment>, Vec<(i32, i32)>)> {
 
     // Observed SHV samples return to origin with needle lifted.
     if x_raw != 0 || y_raw != 0 {
-        add_jump16(&mut segments.last_mut().unwrap().records, -x_raw, -y_raw)?;
+        add_trim_jump16(&mut segments.last_mut().unwrap().records, -x_raw, -y_raw)?;
         event_positions_cart.push((0, 0));
     }
 
@@ -224,26 +264,7 @@ fn new_segment(design: &Design, thread_index: usize, x_raw: i32, y_raw: i32) -> 
 }
 
 fn thread_to_color_index(thread: &Thread) -> u8 {
-    if let Some((r, g, b)) = parse_hex_color(thread.color.as_deref()) {
-        if r <= 32 && g <= 32 && b <= 32 {
-            return DEFAULT_BLACK_COLOR_INDEX;
-        }
-    }
-    DEFAULT_OTHER_COLOR_INDEX
-}
-
-fn parse_hex_color(value: Option<&str>) -> Option<(u8, u8, u8)> {
-    let mut s = value?.trim();
-    if let Some(stripped) = s.strip_prefix('#') {
-        s = stripped;
-    }
-    if s.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-    Some((r, g, b))
+    thread.shv_color().index
 }
 
 fn safe_ascii_name(name: &str, max_len: usize) -> Result<Vec<u8>> {
@@ -269,6 +290,11 @@ fn safe_ascii_name(name: &str, max_len: usize) -> Result<Vec<u8>> {
         bail!("empty SHV name");
     }
     Ok(bytes)
+}
+
+fn add_trim_jump16(records: &mut Vec<u8>, dx_raw: i32, dy_raw: i32) -> Result<()> {
+    records.extend_from_slice(&[0x80, 0x03]);
+    add_jump16(records, dx_raw, dy_raw)
 }
 
 fn add_jump16(records: &mut Vec<u8>, dx_raw: i32, dy_raw: i32) -> Result<()> {
@@ -415,9 +441,14 @@ pub fn parse_generated_shv(blob: &[u8]) -> Result<ShvReadbackReport> {
         if off + 14 > blob.len() {
             bail!("SHV color table is truncated");
         }
+        let color_index = blob[off + 4];
+        let color_name = shv_color_by_index(color_index)
+            .map(|color| color.name.to_owned())
+            .unwrap_or_else(|| format!("Unknown ({color_index})"));
         color_rows.push(ShvColorRowReport {
             records: read_u32(blob, off)?,
-            color_index: blob[off + 4],
+            color_index,
+            color_name,
             start_x_raw: read_i16(blob, off + 10)?,
             start_y_raw: read_i16(blob, off + 12)?,
             raw_hex: hex_bytes(&blob[off..off + 14]),
@@ -516,6 +547,15 @@ pub fn validate_generated_shv(blob: &[u8]) -> Result<ShvReadbackReport> {
             report.record_count_from_bytes
         );
     }
+    let row_record_sum: usize = report.color_rows.iter().map(|r| r.records as usize).sum();
+    if row_record_sum != report.total_records as usize {
+        bail!(
+            "color row record sum mismatch: rows {} vs summary {}",
+            row_record_sum,
+            report.total_records
+        );
+    }
+    validate_color_row_boundaries(blob, &report)?;
     if Some(report.summary_extents) != report.computed_extents {
         bail!(
             "extent mismatch: summary {:?} vs computed {:?}",
@@ -527,6 +567,71 @@ pub fn validate_generated_shv(blob: &[u8]) -> Result<ShvReadbackReport> {
         bail!("final position is not origin: {:?}", report.final_position);
     }
     Ok(report)
+}
+
+fn validate_color_row_boundaries(blob: &[u8], report: &ShvReadbackReport) -> Result<()> {
+    let records: Vec<&[u8]> = blob[report.stitch_offset..].chunks_exact(2).collect();
+    let mut rec_idx = 0usize;
+    let mut x_raw = 0i32;
+    let mut y_raw = 0i32;
+
+    for (seg_idx, row) in report.color_rows.iter().enumerate() {
+        let expected_x = if seg_idx == 0 { 0 } else { x_raw };
+        let expected_y = if seg_idx == 0 { 0 } else { y_raw };
+        if row.start_x_raw as i32 != expected_x || row.start_y_raw as i32 != expected_y {
+            bail!(
+                "color row {} start ({}, {}) does not match stream position ({}, {})",
+                seg_idx + 1,
+                row.start_x_raw,
+                row.start_y_raw,
+                expected_x,
+                expected_y
+            );
+        }
+
+        let seg_end = rec_idx + row.records as usize;
+        if seg_end > records.len() {
+            bail!(
+                "color row {} ends at record {} past stream end {}",
+                seg_idx + 1,
+                seg_end,
+                records.len()
+            );
+        }
+
+        while rec_idx < seg_end {
+            let a = records[rec_idx][0];
+            let b = records[rec_idx][1];
+            if a == 0x80 {
+                if b == 0x01 {
+                    if rec_idx + 4 > seg_end || records[rec_idx + 3] != [0x80, 0x02] {
+                        bail!(
+                            "jump record at {} straddles or violates segment {} boundary",
+                            rec_idx,
+                            seg_idx + 1
+                        );
+                    }
+                    let dx =
+                        i16::from_be_bytes([records[rec_idx + 1][0], records[rec_idx + 1][1]])
+                            as i32;
+                    let dy =
+                        i16::from_be_bytes([records[rec_idx + 2][0], records[rec_idx + 2][1]])
+                            as i32;
+                    x_raw += dx;
+                    y_raw += dy;
+                    rec_idx += 4;
+                } else {
+                    rec_idx += 1;
+                }
+            } else {
+                x_raw += a as i8 as i32;
+                y_raw += b as i8 as i32;
+                rec_idx += 1;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn read_i16(blob: &[u8], off: usize) -> Result<i16> {
@@ -588,4 +693,460 @@ pub fn stitch_points_from_shv(blob: &[u8]) -> Result<Vec<(i32, i32, bool)>> {
         }
     }
     Ok(out)
+}
+
+/// Decode a generated or compatible SHV file back into a [`Design`] and readback report.
+pub fn design_from_shv(blob: &[u8]) -> Result<(Design, ShvReadbackReport)> {
+    let report = parse_generated_shv(blob)?;
+
+    let mut threads = Vec::with_capacity(report.color_rows.len());
+    for row in &report.color_rows {
+        let shv_color = shv_color_by_index(row.color_index).unwrap_or(SHV_BLACK);
+        let mut thread = Thread::from_parts(
+            Some(shv_color.rgb.to_hex()),
+            Some(shv_color.name.to_owned()),
+            None,
+            None,
+        );
+        thread.shv_color_index = Some(row.color_index);
+        if shv_color_by_index(row.color_index).is_none() {
+            thread.shv_color_name = Some(row.color_name.clone());
+            thread.description = Some(row.color_name.clone());
+        }
+        threads.push(thread);
+    }
+    if threads.is_empty() {
+        threads.push(Thread::from_parts(
+            Some(SHV_BLACK.rgb.to_hex()),
+            Some(SHV_BLACK.name.to_owned()),
+            None,
+            None,
+        ));
+    }
+
+    let stitch_stream = &blob[report.stitch_offset..];
+    let records: Vec<&[u8]> = stitch_stream.chunks_exact(2).collect();
+    let mut points = Vec::with_capacity(records.len() + 1);
+    let mut i = 0usize;
+    let mut x_raw = 0i32;
+    let mut y_raw = 0i32;
+    let mut seg_idx = 0usize;
+    let mut seg_records_remaining = report
+        .color_rows
+        .first()
+        .map(|row| row.records as usize)
+        .unwrap_or(usize::MAX);
+
+    while i < records.len() {
+        while seg_records_remaining == 0 && seg_idx + 1 < report.color_rows.len() {
+            seg_idx += 1;
+            points.push(StitchPoint {
+                x: x_raw,
+                y: -y_raw,
+                command: StitchCommand::ColorChange,
+            });
+            seg_records_remaining = report.color_rows[seg_idx].records as usize;
+        }
+
+        let a = records[i][0];
+        let b = records[i][1];
+        let consumed = if a == 0x80 {
+            if b == 0x01 && i + 3 < records.len() && records[i + 3] == [0x80, 0x02] {
+                let dx = i16::from_be_bytes([records[i + 1][0], records[i + 1][1]]) as i32;
+                let dy = i16::from_be_bytes([records[i + 2][0], records[i + 2][1]]) as i32;
+                x_raw += dx;
+                y_raw += dy;
+                points.push(StitchPoint {
+                    x: x_raw,
+                    y: -y_raw,
+                    command: StitchCommand::Jump,
+                });
+                4
+            } else if b == 0x03 {
+                points.push(StitchPoint {
+                    x: x_raw,
+                    y: -y_raw,
+                    command: StitchCommand::Trim,
+                });
+                1
+            } else {
+                points.push(StitchPoint {
+                    x: x_raw,
+                    y: -y_raw,
+                    command: StitchCommand::Jump,
+                });
+                1
+            }
+        } else {
+            x_raw += a as i8 as i32;
+            y_raw += b as i8 as i32;
+            points.push(StitchPoint {
+                x: x_raw,
+                y: -y_raw,
+                command: StitchCommand::Stitch,
+            });
+            1
+        };
+
+        i += consumed;
+        seg_records_remaining = seg_records_remaining.saturating_sub(consumed);
+    }
+
+    points.push(StitchPoint {
+        x: x_raw,
+        y: -y_raw,
+        command: StitchCommand::End,
+    });
+
+    let design = Design {
+        name: report.name.clone(),
+        threads,
+        points,
+    };
+    Ok((design, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::StitchPoint;
+
+    #[test]
+    fn writes_and_reads_back_expected_shv_color_indices_and_names() {
+        let hexes = [
+            "#ffffff", "#000000", "#878787", "#904f1d", "#f20000", "#228b22",
+        ];
+        let threads: Vec<Thread> = hexes
+            .iter()
+            .map(|hex| Thread::from_parts(Some((*hex).to_owned()), None, None, None))
+            .collect();
+
+        let mut points = Vec::new();
+        for i in 0..threads.len() {
+            if i > 0 {
+                points.push(StitchPoint {
+                    x: (i as i32) * 10,
+                    y: 0,
+                    command: StitchCommand::ColorChange,
+                });
+            }
+            points.push(StitchPoint {
+                x: (i as i32) * 10,
+                y: 0,
+                command: StitchCommand::Jump,
+            });
+            points.push(StitchPoint {
+                x: (i as i32) * 10 + 5,
+                y: 10,
+                command: StitchCommand::Stitch,
+            });
+            points.push(StitchPoint {
+                x: (i as i32) * 10 + 10,
+                y: 0,
+                command: StitchCommand::Stitch,
+            });
+        }
+        points.push(StitchPoint {
+            x: 0,
+            y: 0,
+            command: StitchCommand::End,
+        });
+
+        let design = Design {
+            name: "colors".to_owned(),
+            threads,
+            points,
+        };
+
+        let blob = build_shv(&design, &ShvOptions::default()).unwrap();
+        let report = validate_generated_shv(&blob).unwrap();
+
+        let got: Vec<(u8, &str)> = report
+            .color_rows
+            .iter()
+            .map(|row| (row.color_index, row.color_name.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (12, "White"),
+                (0, "Black"),
+                (6, "Gray"),
+                (11, "Brown"),
+                (3, "Red"),
+                (34, "Dark Green"),
+            ]
+        );
+    }
+
+    #[test]
+    fn design_from_shv_round_trips_segments_and_colors() {
+        let threads = vec![
+            Thread::from_parts(Some("#f20000".to_owned()), None, None, None),
+            Thread::from_parts(Some("#000000".to_owned()), None, None, None),
+        ];
+        let points = vec![
+            StitchPoint {
+                x: 0,
+                y: 0,
+                command: StitchCommand::Jump,
+            },
+            StitchPoint {
+                x: 10,
+                y: 10,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 10,
+                y: 10,
+                command: StitchCommand::ColorChange,
+            },
+            StitchPoint {
+                x: 20,
+                y: 20,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 0,
+                y: 0,
+                command: StitchCommand::End,
+            },
+        ];
+        let design = Design {
+            name: "TwoTone".to_owned(),
+            threads,
+            points,
+        };
+        let blob = build_shv(&design, &ShvOptions::default()).unwrap();
+        let (decoded, report) = design_from_shv(&blob).unwrap();
+
+        assert_eq!(decoded.name, "TwoTone");
+        assert_eq!(decoded.threads.len(), 2);
+        assert_eq!(decoded.threads[0].shv_color().index, report.color_rows[0].color_index);
+        assert_eq!(decoded.threads[1].shv_color().index, report.color_rows[1].color_index);
+        let stats = decoded.stats();
+        assert_eq!(stats.stitches, 2);
+        assert_eq!(stats.color_changes, 1);
+    }
+
+    #[test]
+    fn emits_80_03_before_initial_mid_color_change_and_return_jumps() {
+        let threads = vec![
+            Thread::from_parts(Some("#f20000".to_owned()), None, None, None),
+            Thread::from_parts(Some("#000000".to_owned()), None, None, None),
+        ];
+        let points = vec![
+            StitchPoint {
+                x: 100,
+                y: 50,
+                command: StitchCommand::Jump,
+            },
+            StitchPoint {
+                x: 100,
+                y: 50,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 110,
+                y: 50,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 150,
+                y: 50,
+                command: StitchCommand::Jump,
+            },
+            StitchPoint {
+                x: 150,
+                y: 50,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 160,
+                y: 50,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 160,
+                y: 50,
+                command: StitchCommand::ColorChange,
+            },
+            StitchPoint {
+                x: -40,
+                y: -20,
+                command: StitchCommand::Jump,
+            },
+            StitchPoint {
+                x: -40,
+                y: -20,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: -30,
+                y: -20,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 0,
+                y: 0,
+                command: StitchCommand::End,
+            },
+        ];
+        let design = Design {
+            name: "JumpPrefix".to_owned(),
+            threads,
+            points,
+        };
+
+        let blob = build_shv(&design, &ShvOptions::default()).unwrap();
+        let report = validate_generated_shv(&blob).unwrap();
+
+        assert_eq!(report.command_counts.get("80 03"), Some(&4));
+        assert_eq!(report.command_counts.get("80 01"), Some(&4));
+        assert_eq!(report.color_rows.len(), 2);
+        assert_eq!(
+            (
+                report.color_rows[0].start_x_raw,
+                report.color_rows[0].start_y_raw
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            (
+                report.color_rows[1].start_x_raw,
+                report.color_rows[1].start_y_raw
+            ),
+            (160, -50)
+        );
+
+        let stream = &blob[report.stitch_offset..];
+        let seg1_bytes = report.color_rows[0].records as usize * 2;
+        assert_eq!(&stream[..4], &[0x80, 0x03, 0x80, 0x01]);
+        assert_eq!(
+            &stream[seg1_bytes..seg1_bytes + 4],
+            &[0x80, 0x03, 0x80, 0x01]
+        );
+        assert_eq!(
+            &stream[stream.len() - 10..stream.len() - 6],
+            &[0x80, 0x03, 0x80, 0x01]
+        );
+        assert_eq!(&stream[stream.len() - 2..], &[0x80, 0x02]);
+    }
+
+    #[test]
+    fn coalesces_trim_and_consecutive_jumps_and_round_trips_identically() {
+        let threads = vec![
+            Thread::from_parts(Some("#f20000".to_owned()), None, None, None),
+            Thread::from_parts(Some("#000000".to_owned()), None, None, None),
+        ];
+        let points = vec![
+            StitchPoint {
+                x: 0,
+                y: 0,
+                command: StitchCommand::Jump,
+            },
+            StitchPoint {
+                x: 20,
+                y: 10,
+                command: StitchCommand::Trim,
+            },
+            StitchPoint {
+                x: 40,
+                y: 20,
+                command: StitchCommand::Jump,
+            },
+            StitchPoint {
+                x: 60,
+                y: 30,
+                command: StitchCommand::Jump,
+            },
+            StitchPoint {
+                x: 60,
+                y: 30,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 70,
+                y: 30,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 70,
+                y: 30,
+                command: StitchCommand::Trim,
+            },
+            StitchPoint {
+                x: 80,
+                y: 30,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 80,
+                y: 30,
+                command: StitchCommand::ColorChange,
+            },
+            StitchPoint {
+                x: 80,
+                y: 30,
+                command: StitchCommand::Trim,
+            },
+            StitchPoint {
+                x: 100,
+                y: 40,
+                command: StitchCommand::Jump,
+            },
+            StitchPoint {
+                x: 100,
+                y: 40,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 110,
+                y: 40,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 0,
+                y: 0,
+                command: StitchCommand::End,
+            },
+        ];
+        let design = Design {
+            name: "Coalesce".to_owned(),
+            threads,
+            points,
+        };
+
+        let blob = build_shv(&design, &ShvOptions::default()).unwrap();
+        let report = validate_generated_shv(&blob).unwrap();
+
+        assert_eq!(report.command_counts.get("80 03"), Some(&4));
+        assert_eq!(report.command_counts.get("80 01"), Some(&3));
+        let stream = &blob[report.stitch_offset..];
+        let zero_jump = [0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x80, 0x02];
+        assert!(
+            !stream.windows(zero_jump.len()).any(|w| w == zero_jump),
+            "unexpected zero-delta 16-bit jump in stream"
+        );
+
+        let (decoded, _) = design_from_shv(&blob).unwrap();
+        let reencoded = build_shv(&decoded, &ShvOptions::default()).unwrap();
+        let reencoded_report = validate_generated_shv(&reencoded).unwrap();
+
+        assert_eq!(
+            &reencoded[reencoded_report.stitch_offset..],
+            &blob[report.stitch_offset..]
+        );
+        let orig_rows: Vec<&str> = report
+            .color_rows
+            .iter()
+            .map(|r| r.raw_hex.as_str())
+            .collect();
+        let re_rows: Vec<&str> = reencoded_report
+            .color_rows
+            .iter()
+            .map(|r| r.raw_hex.as_str())
+            .collect();
+        assert_eq!(re_rows, orig_rows);
+    }
 }

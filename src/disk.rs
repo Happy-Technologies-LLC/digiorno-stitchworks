@@ -144,6 +144,33 @@ pub fn export_single_menu_disk(
 ) -> Result<DiskExportReport> {
     let root_dir = root_dir.as_ref();
     let designs = load_disk_designs(root_dir, options)?;
+    export_single_menu_disk_from_designs(root_dir, &designs, options)
+}
+
+/// Export a single-menu Designer 1 disk layout from an explicit ordered slice of designs.
+pub fn export_single_menu_disk_from_designs(
+    root_dir: impl AsRef<Path>,
+    designs: &[DiskDesignInput],
+    options: &DiskExportOptions,
+) -> Result<DiskExportReport> {
+    let root_dir = root_dir.as_ref();
+    if designs.is_empty() {
+        bail!("no designs were provided for disk export");
+    }
+    if designs.len() > MAX_MENU_DESIGNS {
+        bail!(
+            "single-menu disk export supports at most {MAX_MENU_DESIGNS} designs; found {}",
+            designs.len()
+        );
+    }
+    for input in designs {
+        if input.slot == 0 || input.slot as usize > MAX_MENU_DESIGNS {
+            bail!(
+                "design slot must be 1..={MAX_MENU_DESIGNS}, got {}",
+                input.slot
+            );
+        }
+    }
     let menu_dir = root_dir.join(MENU_DIR);
     fs::create_dir_all(&menu_dir)
         .with_context(|| format!("creating menu directory {}", menu_dir.display()))?;
@@ -153,7 +180,7 @@ pub fn export_single_menu_disk(
 
     let mut written_files = Vec::new();
     let mut written_designs = Vec::new();
-    for input in &designs {
+    for input in designs {
         let output = menu_dir.join(format!("DES01_{:02}.SHV", input.slot));
         let shv = build_shv(
             &input.design,
@@ -176,7 +203,7 @@ pub fn export_single_menu_disk(
     }
 
     let mhv_path = menu_dir.join(MENU_FILE);
-    fs::write(&mhv_path, build_mhv(options, &designs)?)
+    fs::write(&mhv_path, build_mhv(options, designs)?)
         .with_context(|| format!("writing {}", mhv_path.display()))?;
     written_files.push(mhv_path);
 
@@ -1018,6 +1045,39 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn export_single_menu_disk_from_designs_respects_custom_order_and_labels() {
+        let dir = temp_test_dir("custom_order");
+        fs::create_dir_all(&dir).unwrap();
+
+        let designs = vec![
+            sample_disk_design(1, "SecondFirst"),
+            sample_disk_design(2, "FirstSecond"),
+        ];
+        let options = DiskExportOptions {
+            disk_title: "Custom Disk".to_owned(),
+            menu_label: "Custom Menu".to_owned(),
+            ..DiskExportOptions::default()
+        };
+        let report = export_single_menu_disk_from_designs(&dir, &designs, &options).unwrap();
+        assert_eq!(report.designs.len(), 2);
+        assert_eq!(report.designs[0].slot, 1);
+        assert_eq!(report.designs[0].label, "SecondFirst");
+        assert_eq!(report.designs[1].slot, 2);
+        assert_eq!(report.designs[1].label, "FirstSecond");
+
+        let phv = fs::read(dir.join(ROOT_MENU_FILE)).unwrap();
+        assert!(phv[0x5a..0x72].starts_with(b"Custom Disk"));
+        let mhv = fs::read(dir.join(MENU_DIR).join(MENU_FILE)).unwrap();
+        assert!(mhv[0x56..0x62].starts_with(b"Custom Menu"));
+        assert_eq!(
+            crate::shv::read_shv_name(&fs::read(dir.join(MENU_DIR).join("DES01_01.SHV")).unwrap())
+                .unwrap(),
+            "SecondFirst"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn temp_test_dir(name: &str) -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1051,12 +1111,12 @@ mod tests {
             label: name.to_owned(),
             design: Design {
                 name: name.to_owned(),
-                threads: vec![crate::model::Thread {
-                    color: Some("#df5bd7".to_owned()),
-                    description: None,
-                    catalog_number: None,
-                    brand: None,
-                }],
+                threads: vec![crate::model::Thread::from_parts(
+                    Some("#df5bd7".to_owned()),
+                    None,
+                    None,
+                    None,
+                )],
                 points: vec![
                     crate::model::StitchPoint {
                         x: 0,

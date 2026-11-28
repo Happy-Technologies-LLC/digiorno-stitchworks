@@ -1,3 +1,6 @@
+use crate::color::{
+    Rgb, SHV_BLACK, ShvColor, nearest_shv_color, shv_color_by_index, shv_color_by_name,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -74,16 +77,101 @@ impl FromStr for SignatureMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Thread {
+    #[serde(default)]
+    pub rgb: Option<Rgb>,
     #[serde(default)]
     pub color: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
+    pub shv_color_index: Option<u8>,
+    #[serde(default)]
+    pub shv_color_name: Option<String>,
+    #[serde(default)]
     pub catalog_number: Option<String>,
     #[serde(default)]
     pub brand: Option<String>,
+}
+
+impl Thread {
+    /// Construct a normalized [`Thread`] from raw metadata, resolving its RGB and SHV color.
+    pub fn from_parts(
+        color: Option<String>,
+        description: Option<String>,
+        catalog_number: Option<String>,
+        brand: Option<String>,
+    ) -> Self {
+        let trimmed_color = clean_optional_string(color);
+        let trimmed_desc = clean_optional_string(description);
+        let catalog_number = clean_optional_string(catalog_number);
+        let brand = clean_optional_string(brand);
+
+        let rgb = trimmed_color.as_deref().and_then(Rgb::parse);
+        let normalized_color = rgb.map(Rgb::to_hex).or(trimmed_color);
+        let shv_color = rgb
+            .map(nearest_shv_color)
+            .or_else(|| trimmed_desc.as_deref().and_then(shv_color_by_name))
+            .unwrap_or(SHV_BLACK);
+        let description = trimmed_desc.or_else(|| Some(shv_color.name.to_owned()));
+
+        Self {
+            rgb,
+            color: normalized_color,
+            description,
+            shv_color_index: Some(shv_color.index),
+            shv_color_name: Some(shv_color.name.to_owned()),
+            catalog_number,
+            brand,
+        }
+    }
+
+    /// Return the parsed RGB value from `rgb` or `color`, if available.
+    pub fn resolved_rgb(&self) -> Option<Rgb> {
+        self.rgb
+            .or_else(|| self.color.as_deref().and_then(Rgb::parse))
+    }
+
+    /// Return the resolved SHV palette color entry for this thread.
+    pub fn shv_color(&self) -> ShvColor {
+        self.shv_color_index
+            .and_then(shv_color_by_index)
+            .or_else(|| self.resolved_rgb().map(nearest_shv_color))
+            .or_else(|| self.description.as_deref().and_then(shv_color_by_name))
+            .unwrap_or(SHV_BLACK)
+    }
+
+    /// Return the thread's RGB color, falling back to its resolved SHV color.
+    pub fn effective_rgb(&self) -> Rgb {
+        self.resolved_rgb().unwrap_or_else(|| self.shv_color().rgb)
+    }
+
+    /// Return a non-empty human-readable name for this thread.
+    pub fn display_name(&self) -> &str {
+        self.description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.shv_color_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| self.shv_color().name)
+    }
+}
+
+fn clean_optional_string(value: Option<String>) -> Option<String> {
+    value.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +290,141 @@ impl Design {
             height: max_y - min_y,
         }
     }
+
+    /// Estimate stitch geometry, thread consumption, and sewing duration for this design.
+    pub fn stitch_metrics(&self) -> StitchMetrics {
+        const SECONDS_PER_STITCH: f64 = 0.10;
+        const LONG_STITCH_THRESHOLD_MM: f64 = 4.0;
+        const EXTRA_SECONDS_PER_LONG_MM: f64 = 0.012;
+        const SECONDS_PER_JUMP_GROUP: f64 = 1.5;
+        const SECONDS_PER_COLOR_CHANGE: f64 = 45.0;
+        const TOP_THREAD_LENGTH_FACTOR: f64 = 1.3;
+        const TOP_THREAD_PER_STITCH_MM: f64 = 0.5;
+        const STOP_TAIL_MM: f64 = 100.0;
+        const JUMP_TAIL_MM: f64 = 50.0;
+        const BOBBIN_RATIO: f64 = 0.35;
+
+        let mut stops = vec![ThreadStopMetrics::default(); self.threads.len().max(1)];
+        let mut thread_idx = 0usize;
+        let mut prev: Option<(i32, i32)> = None;
+        let mut in_jump_group = false;
+        let mut color_changes = 0usize;
+        let mut max_stitch_mm = 0.0_f64;
+
+        for point in &self.points {
+            match &point.command {
+                StitchCommand::End => break,
+                StitchCommand::Stitch => {
+                    let stop = &mut stops[thread_idx];
+                    if let Some((px, py)) = prev {
+                        let len_mm =
+                            ((point.x - px) as f64).hypot((point.y - py) as f64) * 0.1;
+                        stop.stitch_path_mm += len_mm;
+                        max_stitch_mm = max_stitch_mm.max(len_mm);
+                        stop.sew_seconds += SECONDS_PER_STITCH
+                            + EXTRA_SECONDS_PER_LONG_MM
+                                * (len_mm - LONG_STITCH_THRESHOLD_MM).max(0.0);
+                    } else {
+                        stop.sew_seconds += SECONDS_PER_STITCH;
+                    }
+                    stop.stitches += 1;
+                    prev = Some((point.x, point.y));
+                    in_jump_group = false;
+                }
+                StitchCommand::Jump | StitchCommand::Trim => {
+                    let stop = &mut stops[thread_idx];
+                    if !in_jump_group {
+                        stop.jump_groups += 1;
+                        stop.sew_seconds += SECONDS_PER_JUMP_GROUP;
+                        in_jump_group = true;
+                    }
+                    prev = Some((point.x, point.y));
+                }
+                StitchCommand::ColorChange | StitchCommand::Stop => {
+                    color_changes += 1;
+                    thread_idx = (thread_idx + 1).min(stops.len().saturating_sub(1));
+                    prev = None;
+                    in_jump_group = false;
+                }
+                StitchCommand::Other(_) => {
+                    prev = None;
+                    in_jump_group = false;
+                }
+            }
+        }
+
+        let mut total_stitches = 0usize;
+        let mut total_jump_groups = 0usize;
+        let mut total_path_mm = 0.0_f64;
+        let mut total_top_m = 0.0_f64;
+        let mut total_bobbin_m = 0.0_f64;
+        let mut sew_seconds = 0.0_f64;
+
+        for stop in &mut stops {
+            if stop.stitches > 0 {
+                let top_mm = TOP_THREAD_LENGTH_FACTOR * stop.stitch_path_mm
+                    + TOP_THREAD_PER_STITCH_MM * (stop.stitches as f64)
+                    + STOP_TAIL_MM
+                    + JUMP_TAIL_MM * (stop.jump_groups as f64);
+                stop.top_thread_m = top_mm / 1000.0;
+                stop.bobbin_thread_m = stop.top_thread_m * BOBBIN_RATIO;
+            }
+            total_stitches += stop.stitches;
+            total_jump_groups += stop.jump_groups;
+            total_path_mm += stop.stitch_path_mm;
+            total_top_m += stop.top_thread_m;
+            total_bobbin_m += stop.bobbin_thread_m;
+            sew_seconds += stop.sew_seconds;
+        }
+
+        let color_change_seconds = color_changes as f64 * SECONDS_PER_COLOR_CHANGE;
+        let avg_stitch_mm = if total_stitches > 0 {
+            total_path_mm / total_stitches as f64
+        } else {
+            0.0
+        };
+
+        StitchMetrics {
+            stitches: total_stitches,
+            jump_groups: total_jump_groups,
+            color_changes,
+            avg_stitch_mm,
+            max_stitch_mm,
+            stitch_path_m: total_path_mm / 1000.0,
+            top_thread_m: total_top_m,
+            bobbin_thread_m: total_bobbin_m,
+            sew_seconds,
+            color_change_seconds,
+            total_seconds: sew_seconds + color_change_seconds,
+            stops,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThreadStopMetrics {
+    pub stitches: usize,
+    pub jump_groups: usize,
+    pub stitch_path_mm: f64,
+    pub top_thread_m: f64,
+    pub bobbin_thread_m: f64,
+    pub sew_seconds: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StitchMetrics {
+    pub stitches: usize,
+    pub jump_groups: usize,
+    pub color_changes: usize,
+    pub avg_stitch_mm: f64,
+    pub max_stitch_mm: f64,
+    pub stitch_path_m: f64,
+    pub top_thread_m: f64,
+    pub bobbin_thread_m: f64,
+    pub sew_seconds: f64,
+    pub color_change_seconds: f64,
+    pub total_seconds: f64,
+    pub stops: Vec<ThreadStopMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,7 +446,8 @@ pub struct DesignStats {
 
 #[cfg(test)]
 mod tests {
-    use super::StitchCommand;
+    use super::{Design, StitchCommand, StitchPoint, Thread};
+    use crate::color::Rgb;
 
     #[test]
     fn parses_inkstitch_color_change_with_metadata() {
@@ -231,5 +455,127 @@ mod tests {
             StitchCommand::from_inkstitch_str("COLOR_CHANGE t1 n2"),
             StitchCommand::ColorChange
         );
+    }
+
+    #[test]
+    fn thread_from_parts_auto_names_and_normalizes_hex() {
+        let thread = Thread::from_parts(Some(" #0E5FBB ".to_owned()), Some("  ".to_owned()), None, None);
+        assert_eq!(thread.rgb, Some(Rgb::new(14, 95, 187)));
+        assert_eq!(thread.color.as_deref(), Some("#0e5fbb"));
+        assert_eq!(thread.description.as_deref(), Some("Blue"));
+        assert_eq!(thread.shv_color_index, Some(1));
+        assert_eq!(thread.shv_color_name.as_deref(), Some("Blue"));
+        assert_eq!(thread.display_name(), "Blue");
+    }
+
+    #[test]
+    fn thread_from_parts_preserves_custom_description_and_resolves_shv() {
+        let thread = Thread::from_parts(
+            Some("#904f1d".to_owned()),
+            Some(" Saddle Stitch ".to_owned()),
+            Some("1129".to_owned()),
+            Some("Sulky".to_owned()),
+        );
+        assert_eq!(thread.description.as_deref(), Some("Saddle Stitch"));
+        assert_eq!(thread.shv_color_index, Some(11));
+        assert_eq!(thread.shv_color_name.as_deref(), Some("Brown"));
+        assert_eq!(thread.catalog_number.as_deref(), Some("1129"));
+        assert_eq!(thread.brand.as_deref(), Some("Sulky"));
+        assert_eq!(thread.display_name(), "Saddle Stitch");
+    }
+
+    #[test]
+    fn thread_from_parts_falls_back_to_description_when_color_missing() {
+        let thread = Thread::from_parts(None, Some("dark-grey".to_owned()), None, None);
+        assert_eq!(thread.rgb, None);
+        assert_eq!(thread.shv_color_index, Some(38));
+        assert_eq!(thread.shv_color_name.as_deref(), Some("Dark Gray"));
+        assert_eq!(thread.effective_rgb(), Rgb::new(72, 72, 72));
+    }
+
+    #[test]
+    fn manual_thread_resolves_color_dynamically() {
+        let thread = Thread {
+            color: Some("#f20000".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(thread.resolved_rgb(), Some(Rgb::new(242, 0, 0)));
+        assert_eq!(thread.shv_color().index, 3);
+        assert_eq!(thread.shv_color().name, "Red");
+        assert_eq!(thread.display_name(), "Red");
+    }
+
+    #[test]
+    fn stitch_metrics_computes_thread_and_time_estimates() {
+        let design = Design {
+            name: "metrics".to_owned(),
+            threads: vec![
+                Thread::from_parts(Some("#000000".to_owned()), None, None, None),
+                Thread::from_parts(Some("#ff0000".to_owned()), None, None, None),
+            ],
+            points: vec![
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::Jump,
+                },
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::Trim,
+                },
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 30,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 30,
+                    y: 40,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::ColorChange,
+                },
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 100,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::End,
+                },
+            ],
+        };
+
+        let m = design.stitch_metrics();
+        assert_eq!(m.stitches, 5);
+        assert_eq!(m.jump_groups, 1);
+        assert_eq!(m.color_changes, 1);
+        assert_eq!(m.stops.len(), 2);
+        // Stop 0: 3mm + 4mm = 7mm; Stop 1: 10mm; total = 17mm
+        assert!((m.stops[0].stitch_path_mm - 7.0).abs() < 1e-6);
+        assert!((m.stops[1].stitch_path_mm - 10.0).abs() < 1e-6);
+        assert!((m.stitch_path_m - 0.017).abs() < 1e-6);
+        assert!((m.max_stitch_mm - 10.0).abs() < 1e-6);
+        assert!((m.avg_stitch_mm - 3.4).abs() < 1e-6);
+        assert!((m.color_change_seconds - 45.0).abs() < 1e-6);
+        assert!(m.top_thread_m > m.stitch_path_m);
+        assert!((m.bobbin_thread_m - m.top_thread_m * 0.35).abs() < 1e-9);
+        assert!((m.total_seconds - (m.sew_seconds + m.color_change_seconds)).abs() < 1e-9);
     }
 }

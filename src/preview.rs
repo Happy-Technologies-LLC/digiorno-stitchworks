@@ -1,3 +1,4 @@
+use crate::color::{Rgb, is_neutral_oklab, rgb_to_oklab};
 use crate::model::{Design, StitchCommand, StitchPoint};
 use anyhow::{Result, bail};
 
@@ -226,38 +227,44 @@ pub fn quantized_thread_index(design: &Design, index: usize) -> u8 {
     let Some(thread) = design.threads.get(index).or_else(|| design.threads.first()) else {
         return 1;
     };
-    let Some(rgb) = parse_hex_rgb(thread.color.as_deref()) else {
-        return 1;
-    };
-    nearest_palette_value(rgb)
+    nearest_palette_value(thread.effective_rgb())
 }
 
-fn parse_hex_rgb(value: Option<&str>) -> Option<[u8; 3]> {
-    let mut s = value?.trim();
-    if let Some(stripped) = s.strip_prefix('#') {
-        s = stripped;
+/// Map an sRGB thread color to the closest Designer 1 4bpp foreground palette index (`1..=15`).
+///
+/// Index `0` is the LCD amber background and is never returned. Neutrals stay in `{1, 10, 2}`
+/// so grays do not drift into pink/mauve, while chromatic threads prioritize Oklab hue accuracy.
+pub fn nearest_palette_value(rgb: Rgb) -> u8 {
+    let (l, a, b) = rgb_to_oklab(rgb);
+    if is_neutral_oklab(l, a, b) {
+        return if l < 0.36 {
+            1
+        } else if l > 0.88 {
+            2
+        } else {
+            10
+        };
     }
-    if s.len() != 6 {
-        return None;
-    }
-    Some([
-        u8::from_str_radix(&s[0..2], 16).ok()?,
-        u8::from_str_radix(&s[2..4], 16).ok()?,
-        u8::from_str_radix(&s[4..6], 16).ok()?,
-    ])
-}
 
-fn nearest_palette_value(rgb: [u8; 3]) -> u8 {
-    DESIGNER1_PALETTE
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, color)| {
-            let dr = rgb[0] as i32 - color[0] as i32;
-            let dg = rgb[1] as i32 - color[1] as i32;
-            let db = rgb[2] as i32 - color[2] as i32;
-            dr * dr + dg * dg + db * db
+    let h = b.atan2(a);
+    [3usize, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15]
+        .into_iter()
+        .min_by(|&lhs, &rhs| {
+            let dist = |idx: usize| {
+                let [r, g, b_ch] = DESIGNER1_PALETTE[idx];
+                let (lb, ab, bb) = rgb_to_oklab(Rgb::new(r, g, b_ch));
+                let hb = bb.atan2(ab);
+                let mut dh = (h - hb).abs();
+                if dh > std::f64::consts::PI {
+                    dh = std::f64::consts::TAU - dh;
+                }
+                0.5 * (l - lb).powi(2)
+                    + 1.5 * ((a - ab).powi(2) + (b - bb).powi(2))
+                    + 0.12 * dh.powi(2)
+            };
+            dist(lhs).total_cmp(&dist(rhs))
         })
-        .map(|(idx, _)| idx as u8)
+        .map(|idx| idx as u8)
         .unwrap_or(1)
 }
 
@@ -358,4 +365,47 @@ pub fn design_path_svg(design: &Design, svg_width: f64, svg_height: f64) -> Stri
 </svg>
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_palette_entries_self_match() {
+        for (idx, [r, g, b]) in DESIGNER1_PALETTE.iter().enumerate().skip(1) {
+            assert_eq!(
+                nearest_palette_value(Rgb::new(*r, *g, *b)),
+                idx as u8,
+                "palette index {idx} did not self-match"
+            );
+        }
+    }
+
+    #[test]
+    fn never_returns_background_index_zero() {
+        let [r, g, b] = DESIGNER1_PALETTE[0];
+        let matched = nearest_palette_value(Rgb::new(r, g, b));
+        assert_ne!(matched, 0);
+        assert_eq!(matched, 9);
+    }
+
+    #[test]
+    fn grays_stay_gray_instead_of_drifting_to_pink_or_mauve() {
+        for hex in ["#878787", "#9d9d9d", "#a8a8a8", "#c0c0c0", "#cccccc"] {
+            let rgb = Rgb::parse(hex).unwrap();
+            assert_eq!(nearest_palette_value(rgb), 10, "for {hex}");
+        }
+        assert_eq!(nearest_palette_value(Rgb::parse("#000000").unwrap()), 1);
+        assert_eq!(nearest_palette_value(Rgb::parse("#333333").unwrap()), 1);
+        assert_eq!(nearest_palette_value(Rgb::parse("#f5f5f5").unwrap()), 2);
+        assert_eq!(nearest_palette_value(Rgb::parse("#ffffff").unwrap()), 2);
+    }
+
+    #[test]
+    fn chromatic_colors_preserve_hue_family() {
+        assert_eq!(nearest_palette_value(Rgb::parse("#a8d8f0").unwrap()), 3);
+        assert_eq!(nearest_palette_value(Rgb::parse("#ffcddc").unwrap()), 14);
+        assert_eq!(nearest_palette_value(Rgb::parse("#904f1d").unwrap()), 12);
+    }
 }

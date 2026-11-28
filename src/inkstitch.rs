@@ -29,11 +29,23 @@ impl Default for LoadOptions {
 #[derive(Debug, Deserialize, Default)]
 struct InkStitchFile {
     #[serde(default)]
-    threadlist: Vec<Thread>,
+    threadlist: Vec<RawThread>,
     #[serde(default)]
     stitches: Vec<RawStitch>,
     #[serde(default)]
     extras: Extras,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawThread {
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    catalog_number: Option<String>,
+    #[serde(default)]
+    brand: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -155,13 +167,20 @@ fn normalize_inkstitch(
         });
     }
 
-    let mut threads = parsed.threadlist;
+    let mut threads: Vec<Thread> = parsed
+        .threadlist
+        .into_iter()
+        .map(|raw| {
+            Thread::from_parts(raw.color, raw.description, raw.catalog_number, raw.brand)
+        })
+        .collect();
     if threads.is_empty() {
-        threads.push(Thread {
-            color: Some("#000000".to_owned()),
-            description: Some("Black".to_owned()),
-            ..Thread::default()
-        });
+        threads.push(Thread::from_parts(
+            Some("#000000".to_owned()),
+            Some("Black".to_owned()),
+            None,
+            None,
+        ));
     }
 
     let name = parsed
@@ -179,4 +198,50 @@ fn normalize_inkstitch(
         threads,
         points,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::Rgb;
+
+    #[test]
+    fn normalizes_inkstitch_threads_with_null_descriptions() {
+        let json = r##"{
+            "threadlist": [
+                { "color": "#ffffff", "description": null, "catalog_number": null, "brand": null },
+                { "color": "#000000", "description": null, "catalog_number": null, "brand": null },
+                { "color": "#878787", "description": null, "catalog_number": null, "brand": null },
+                { "color": "#904f1d", "description": null, "catalog_number": null, "brand": null }
+            ],
+            "stitches": [
+                [0.0, 0.0, "JUMP"],
+                [10.0, 0.0, "STITCH"],
+                [10.0, 0.0, "END"]
+            ]
+        }"##;
+        let parsed: InkStitchFile = serde_json::from_str(json).unwrap();
+        let design = normalize_inkstitch(parsed, "test".to_owned(), &LoadOptions::default()).unwrap();
+
+        assert_eq!(design.threads.len(), 4);
+        assert_eq!(design.threads[0].rgb, Some(Rgb::new(255, 255, 255)));
+        assert_eq!(design.threads[0].description.as_deref(), Some("White"));
+        assert_eq!(design.threads[0].shv_color_index, Some(12));
+        assert_eq!(design.threads[0].shv_color_name.as_deref(), Some("White"));
+
+        assert_eq!(design.threads[1].rgb, Some(Rgb::new(0, 0, 0)));
+        assert_eq!(design.threads[1].description.as_deref(), Some("Black"));
+        assert_eq!(design.threads[1].shv_color_index, Some(0));
+        assert_eq!(design.threads[1].shv_color_name.as_deref(), Some("Black"));
+
+        assert_eq!(design.threads[2].rgb, Some(Rgb::new(135, 135, 135)));
+        assert_eq!(design.threads[2].description.as_deref(), Some("Gray"));
+        assert_eq!(design.threads[2].shv_color_index, Some(6));
+        assert_eq!(design.threads[2].shv_color_name.as_deref(), Some("Gray"));
+
+        assert_eq!(design.threads[3].rgb, Some(Rgb::new(144, 79, 29)));
+        assert_eq!(design.threads[3].description.as_deref(), Some("Brown"));
+        assert_eq!(design.threads[3].shv_color_index, Some(11));
+        assert_eq!(design.threads[3].shv_color_name.as_deref(), Some("Brown"));
+    }
 }

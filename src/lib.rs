@@ -1,6 +1,7 @@
 //! Tools for working with Husqvarna/Viking Designer 1 embroidery media.
 //!
 //! The crate provides the shared library used by the CLI and GUI frontends:
+//! - [`color`] parses thread colors and maps them to Husqvarna/Viking `SHV` thread colors.
 //! - [`inkstitch`] loads and normalizes Ink/Stitch JSON into the internal model.
 //! - [`model`] contains shared domain types for stitches, threads, and options.
 //! - [`preview`] renders SVG previews and machine-style preview bitmaps.
@@ -14,6 +15,7 @@
 //! inference from rendered previews.
 
 pub mod cli;
+pub mod color;
 pub mod disk;
 pub mod gotek;
 pub mod gui;

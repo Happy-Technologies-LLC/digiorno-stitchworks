@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Designer 1 Stitchworks
+GenericName=Embroidery File & Disk Tool
+Comment=Convert Ink/Stitch designs to SHV, preview stitches, and manage Designer 1 Gotek media
+Exec=@DESIGNER1_GUI_EXEC@
+Icon=designer1-gui
+Terminal=false
+Categories=Graphics;2DGraphics;
+Keywords=embroidery;husqvarna;viking;designer1;shv;gotek;stitch;
+StartupNotify=true
+StartupWMClass=designer1-gui

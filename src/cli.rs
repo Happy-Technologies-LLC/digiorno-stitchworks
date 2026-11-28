@@ -1,10 +1,11 @@
 use crate::disk::{DiskExportOptions, export_single_menu_disk};
 use crate::inkstitch::{LoadOptions, load_inkstitch_json_file};
-use crate::model::{InputYAxis, SignatureMode};
+use crate::model::{DesignStats, InputYAxis, SignatureMode, Thread};
 use crate::preview::design_path_svg;
 use crate::shv::{ShvOptions, build_shv, validate_generated_shv};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -227,10 +228,20 @@ fn convert(args: ConvertArgs) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+struct InspectReport {
+    #[serde(flatten)]
+    stats: DesignStats,
+    threads: Vec<Thread>,
+}
+
 fn inspect(args: InspectArgs) -> Result<()> {
     let design = load_inkstitch_json_file(&args.common.input, &args.common.load_options())?;
-    let stats = design.stats();
-    println!("{}", serde_json::to_string_pretty(&stats)?);
+    let report = InspectReport {
+        stats: design.stats(),
+        threads: design.threads,
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 

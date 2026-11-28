@@ -181,11 +181,35 @@ var             14-byte color rows
 var             2-byte-record stitch stream
 ```
 
+### SHV Color Table Indices
+
+Each 14-byte color row stores a 1-byte palette index at offset `4`. Observed Husqvarna/Viking `SHV` files (cross-referenced against `pyembroidery`, `libembroidery`, and official Designer 1 disks) map 29 built-in color indices:
+
+- `0`: Black, `1`: Blue, `2`: Green, `3`: Red, `4`: Purple, `5`: Yellow, `6`: Gray, `7`: Light Blue, `8`: Light Green, `9`: Orange, `10`: Pink, `11`: Brown, `12`: White
+- `19`: Light Red, `20`: Light Purple, `21`: Light Yellow, `22`: Light Gray
+- `25`: Light Orange, `26`: Light Pink, `27`: Light Brown
+- `33`: Dark Blue, `34`: Dark Green, `35`: Dark Red, `36`: Dark Purple, `37`: Dark Yellow, `38`: Dark Gray
+- `41`: Dark Orange, `42`: Dark Pink, `43`: Dark Brown
+
 Current validation checks:
 
 - summary total records equals stitch stream bytes / 2,
+- sum of color-row record counts equals summary total records,
+- each color row's start `(x_raw, y_raw)` matches the running stream position at that segment boundary (`row[0]` starts at `(0, 0)`),
 - summary extents equal extents recomputed from the decoded generated stream,
 - final decoded position returns to origin.
+
+### SHV Stitch Stream Commands
+
+- Normal stitches are signed 8-bit relative `(dx_raw, dy_raw)` pairs (`-127..=127`, `+Y` down).
+- `80 01 <dx:i16be> <dy:i16be> 80 02` is a 4-record 16-bit relative long move. Official Husqvarna factory `.SHV` files use it bare (without `80 03`) for long satin stitches exceeding 8-bit deltas.
+- `80 03` is the 1-record needle-up / trim prefix emitted before non-stitching jumps:
+  - before Color 1's opening jump from `(0, 0)` (observed in official factory designs `DES01_08.SHV` and `DES01_09.SHV`),
+  - before mid-color jumps,
+  - before Color 2+ opening jumps,
+  - and before the final return-to-origin jump.
+- Consecutive `Trim` / `Jump` commands in the input are coalesced so they emit a single `80 03` prefix and a single non-zero `80 01 ... 80 02` jump.
+- Color rows preserve standard SHV boundaries: `row[0]` starts at `(0, 0)` and each subsequent row starts at the previous color's final raw position.
 
 ## Confidence / Open Questions
 

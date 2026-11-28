@@ -55,6 +55,16 @@ cargo run --bin designer1-gui
 cargo run --bin designer1-gotek -- --help
 ```
 
+### Local Install
+
+Build release binaries and install them along with icons and the GUI desktop entry into `~/.local`:
+
+```bash
+./scripts/install-local.sh
+# or:
+mise run install
+```
+
 ## CLI Usage
 
 Convert Ink/Stitch JSON to `SHV`:

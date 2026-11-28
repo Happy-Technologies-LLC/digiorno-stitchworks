@@ -1,0 +1,27 @@
+[tools]
+rust = "stable"
+
+[tasks.check]
+description = "Check all targets"
+run = "cargo check --all-targets"
+
+[tasks.test]
+description = "Run unit and integration tests"
+run = "cargo test"
+
+[tasks.build]
+description = "Build debug binaries"
+run = "cargo build"
+
+[tasks.release]
+description = "Build optimized release binaries"
+run = "cargo build --release"
+
+[tasks.gui]
+description = "Run the Designer 1 GUI"
+run = "cargo run --bin designer1-gui"
+
+[tasks.install]
+alias = ["install-local"]
+description = "Build and install binaries, icons, and the GUI desktop entry to ~/.local"
+run = "./scripts/install-local.sh"
