@@ -1035,8 +1035,8 @@ mod tests {
         assert!(dir.join("MENU_02").join("MENU_02.MHV").is_file());
         assert!(dir.join("MENU_03").join("MENU_03.MHV").is_file());
         assert!(dir.join("MENU_04").join("MENU_04.MHV").is_file());
-        assert_eq!(report.designs[0].label, "Alpha");
-        assert_eq!(report.designs[1].label, "Beta");
+        assert_eq!(report.designs[0].label, "A");
+        assert_eq!(report.designs[1].label, "b");
 
         for design in report.designs {
             let bytes = fs::read(design.output).unwrap();

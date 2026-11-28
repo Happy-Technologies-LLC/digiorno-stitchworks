@@ -114,18 +114,26 @@ pub fn load_inkstitch_json_file(path: impl AsRef<Path>, options: &LoadOptions) -
     let parsed: InkStitchFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing Ink/Stitch JSON {}", path.display()))?;
 
-    let fallback_name = path
+    let name = path
         .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("design")
-        .to_owned();
+        .and_then(|stem| stem.to_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            parsed
+                .extras
+                .name
+                .as_ref()
+                .filter(|name| !name.trim().is_empty())
+                .cloned()
+        })
+        .unwrap_or_else(|| "design".to_owned());
 
-    normalize_inkstitch(parsed, fallback_name, options)
+    normalize_inkstitch(parsed, name, options)
 }
 
 fn normalize_inkstitch(
     parsed: InkStitchFile,
-    fallback_name: String,
+    name: String,
     options: &LoadOptions,
 ) -> Result<Design> {
     if parsed.stitches.is_empty() {
@@ -170,9 +178,7 @@ fn normalize_inkstitch(
     let mut threads: Vec<Thread> = parsed
         .threadlist
         .into_iter()
-        .map(|raw| {
-            Thread::from_parts(raw.color, raw.description, raw.catalog_number, raw.brand)
-        })
+        .map(|raw| Thread::from_parts(raw.color, raw.description, raw.catalog_number, raw.brand))
         .collect();
     if threads.is_empty() {
         threads.push(Thread::from_parts(
@@ -182,12 +188,6 @@ fn normalize_inkstitch(
             None,
         ));
     }
-
-    let name = parsed
-        .extras
-        .name
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(fallback_name);
 
     if points.is_empty() {
         return Err(anyhow!("no usable stitch points were found"));
@@ -206,6 +206,19 @@ mod tests {
     use crate::color::Rgb;
 
     #[test]
+    fn uses_json_filename_for_design_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = r#"{"extras":{"name":"Shared SVG"},"stitches":[[0,0,"STITCH"]]}"#;
+        for name in ["front", "back.v2"] {
+            let path = dir.path().join(format!("{name}.json"));
+            std::fs::write(&path, json).unwrap();
+
+            let design = load_inkstitch_json_file(&path, &LoadOptions::default()).unwrap();
+            assert_eq!(design.name, name);
+        }
+    }
+
+    #[test]
     fn normalizes_inkstitch_threads_with_null_descriptions() {
         let json = r##"{
             "threadlist": [
@@ -221,7 +234,8 @@ mod tests {
             ]
         }"##;
         let parsed: InkStitchFile = serde_json::from_str(json).unwrap();
-        let design = normalize_inkstitch(parsed, "test".to_owned(), &LoadOptions::default()).unwrap();
+        let design =
+            normalize_inkstitch(parsed, "test".to_owned(), &LoadOptions::default()).unwrap();
 
         assert_eq!(design.threads.len(), 4);
         assert_eq!(design.threads[0].rgb, Some(Rgb::new(255, 255, 255)));
