@@ -1,3 +1,4 @@
 fn main() -> eframe::Result {
-    designer1_tools::gui::run()
+    let initial_path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    designer1_tools::gui::run_with_path(initial_path)
 }

@@ -1,8 +1,13 @@
 use crate::disk::{DiskExportOptions, export_single_menu_disk};
 use crate::inkstitch::{LoadOptions, load_inkstitch_json_file};
-use crate::model::{DesignStats, InputYAxis, SignatureMode, Thread};
-use crate::preview::design_path_svg;
-use crate::shv::{ShvOptions, build_shv, validate_generated_shv};
+use crate::model::{
+    Design, DesignPreflight, DesignStats, InputYAxis, SignatureMode, StitchMetrics, Thread,
+};
+use crate::preview::{SvgPreviewOptions, render_design_svg, render_sew_out_sheet_svg};
+use crate::shv::{
+    ShvOptions, ShvReadbackReport, build_shv, design_from_shv, parse_generated_shv,
+    validate_generated_shv,
+};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -99,8 +104,20 @@ struct PreviewSvgArgs {
     #[arg(long, default_value_t = 1000.0)]
     width: f64,
 
-    #[arg(long, default_value_t = 300.0)]
+    #[arg(long, default_value_t = 1000.0)]
     height: f64,
+
+    /// Render jump and trim travel moves in red dashed lines.
+    #[arg(long)]
+    show_jumps: bool,
+
+    /// Frame the preview inside a Designer 1 hoop preset.
+    #[arg(long, value_enum)]
+    hoop: Option<HoopArg>,
+
+    /// Render a printable operator sew-out sheet with color stops and machine start records.
+    #[arg(long)]
+    sew_sheet: bool,
 }
 
 #[derive(Debug, Args)]
@@ -127,7 +144,7 @@ struct ExportDiskArgs {
     input_y_axis: YAxisArg,
 
     /// Signature/notice region to write.
-    #[arg(long, value_enum, default_value_t = SignatureArg::Zero)]
+    #[arg(long, value_enum, default_value_t = SignatureArg::Official)]
     signature: SignatureArg,
 
     /// Root disk title used in MENU_SEL.PHV.
@@ -137,6 +154,26 @@ struct ExportDiskArgs {
     /// Root menu label used in MENU_SEL.PHV.
     #[arg(long, default_value = "Menu 1")]
     menu_label: String,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum HoopArg {
+    #[value(name = "100x100")]
+    Standard100,
+    #[value(name = "150x240")]
+    Large150x240,
+    #[value(name = "150x360")]
+    Mega150x360,
+}
+
+impl HoopArg {
+    fn dimensions_mm(self) -> (f64, f64) {
+        match self {
+            Self::Standard100 => (100.0, 100.0),
+            Self::Large150x240 => (150.0, 240.0),
+            Self::Mega150x360 => (150.0, 360.0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -230,24 +267,75 @@ fn convert(args: ConvertArgs) -> Result<()> {
 
 #[derive(Debug, Serialize)]
 struct InspectReport {
+    name: String,
     #[serde(flatten)]
     stats: DesignStats,
+    metrics: StitchMetrics,
+    preflight: DesignPreflight,
     threads: Vec<Thread>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shv_readback: Option<ShvReadbackReport>,
+}
+
+fn load_design_input(args: &CommonInputArgs) -> Result<(Design, Option<ShvReadbackReport>)> {
+    let is_shv = args
+        .input
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("shv"));
+    if is_shv {
+        let bytes = std::fs::read(&args.input)
+            .with_context(|| format!("reading {}", args.input.display()))?;
+        let (design, report) = design_from_shv(&bytes)?;
+        Ok((design, Some(report)))
+    } else {
+        let design = load_inkstitch_json_file(&args.input, &args.load_options())?;
+        Ok((design, None))
+    }
 }
 
 fn inspect(args: InspectArgs) -> Result<()> {
-    let design = load_inkstitch_json_file(&args.common.input, &args.common.load_options())?;
+    let (design, shv_readback) = load_design_input(&args.common)?;
     let report = InspectReport {
+        name: design.name.clone(),
         stats: design.stats(),
+        metrics: design.stitch_metrics(),
+        preflight: design.preflight(),
         threads: design.threads,
+        shv_readback,
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 
 fn preview_svg(args: PreviewSvgArgs) -> Result<()> {
-    let design = load_inkstitch_json_file(&args.common.input, &args.common.load_options())?;
-    let svg = design_path_svg(&design, args.width, args.height);
+    let (design, maybe_report) = load_design_input(&args.common)?;
+    let svg = if args.sew_sheet {
+        let report = match maybe_report {
+            Some(report) => Some(report),
+            None => {
+                let shv = build_shv(&design, &ShvOptions::default())?;
+                Some(parse_generated_shv(&shv)?)
+            }
+        };
+        render_sew_out_sheet_svg(&design, report.as_ref())
+    } else {
+        render_design_svg(
+            &design,
+            &SvgPreviewOptions {
+                width: args.width,
+                height: args.height,
+                show_jumps: args.show_jumps,
+                hoop_mm: args.hoop.map(HoopArg::dimensions_mm),
+            },
+        )
+    };
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating output directory {}", parent.display()))?;
+    }
     std::fs::write(&args.output, svg)
         .with_context(|| format!("writing SVG {}", args.output.display()))?;
     println!("Wrote {}", args.output.display());
@@ -277,4 +365,109 @@ fn export_disk(args: ExportDiskArgs) -> Result<()> {
     )?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_disk_defaults_to_official_signature() {
+        let cli = Cli::parse_from(["designer1", "export-disk", "some-folder"]);
+        let Command::ExportDisk(args) = cli.command else {
+            panic!("expected ExportDisk command");
+        };
+        assert_eq!(SignatureMode::from(args.signature), SignatureMode::Official);
+    }
+
+    #[test]
+    fn preview_svg_parses_hoop_jumps_and_sew_sheet_flags() {
+        let cli = Cli::parse_from([
+            "designer1",
+            "preview-svg",
+            "design.shv",
+            "-o",
+            "out.svg",
+            "--show-jumps",
+            "--hoop",
+            "150x240",
+            "--sew-sheet",
+        ]);
+        let Command::PreviewSvg(args) = cli.command else {
+            panic!("expected PreviewSvg command");
+        };
+        assert_eq!(args.height, 1000.0);
+        assert!(args.show_jumps);
+        assert!(args.sew_sheet);
+        assert_eq!(args.hoop.map(HoopArg::dimensions_mm), Some((150.0, 240.0)));
+    }
+
+    #[test]
+    fn cli_end_to_end_convert_inspect_and_sew_sheet_from_shv() {
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("badge.json");
+        let shv_path = dir.path().join("badge.SHV");
+        let svg_path = dir.path().join("badge-sheet.svg");
+
+        let json = r##"{
+            "threadlist": [
+                {"color": "#dc2626", "description": "Red", "catalog_number": null, "brand": null},
+                {"color": "#2563eb", "description": "Blue", "catalog_number": null, "brand": null}
+            ],
+            "stitches": [
+                [0.0, 0.0, "JUMP"],
+                [30.0, 0.0, "STITCH"],
+                [30.0, 30.0, "STITCH"],
+                [30.0, 30.0, "COLOR_CHANGE"],
+                [60.0, 30.0, "STITCH"],
+                [60.0, 60.0, "STITCH"],
+                [60.0, 60.0, "END"]
+            ]
+        }"##;
+        std::fs::write(&json_path, json).unwrap();
+
+        let Cli {
+            command: Command::Convert(conv_args),
+        } = Cli::parse_from([
+            "designer1",
+            "convert",
+            json_path.to_str().unwrap(),
+            "--output",
+            shv_path.to_str().unwrap(),
+        ])
+        else {
+            panic!("expected Convert");
+        };
+        convert(conv_args).unwrap();
+        assert!(shv_path.is_file());
+
+        let Cli {
+            command: Command::Inspect(inspect_args),
+        } = Cli::parse_from(["designer1", "inspect", shv_path.to_str().unwrap()])
+        else {
+            panic!("expected Inspect");
+        };
+        let (design, readback) = load_design_input(&inspect_args.common).unwrap();
+        assert!(readback.is_some());
+        assert!(design.preflight().fits_standard_100);
+
+        let Cli {
+            command: Command::PreviewSvg(svg_args),
+        } = Cli::parse_from([
+            "designer1",
+            "preview-svg",
+            shv_path.to_str().unwrap(),
+            "--output",
+            svg_path.to_str().unwrap(),
+            "--sew-sheet",
+        ])
+        else {
+            panic!("expected PreviewSvg");
+        };
+        preview_svg(svg_args).unwrap();
+        let sheet = std::fs::read_to_string(&svg_path).unwrap();
+        assert!(sheet.contains("DESIGNER 1 SHV COLOR"));
+        assert!(sheet.contains("START REC"));
+        assert!(sheet.contains("@1"));
+    }
 }

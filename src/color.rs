@@ -74,40 +74,159 @@ pub const SHV_BLACK: ShvColor = ShvColor {
 
 /// Verified 29-color Husqvarna/Viking SHV palette indices and reference RGBs.
 pub const SHV_PALETTE: [ShvColor; 29] = [
-    ShvColor { index: 0, name: "Black", rgb: Rgb::new(0, 0, 0) },
-    ShvColor { index: 1, name: "Blue", rgb: Rgb::new(0, 0, 231) },
-    ShvColor { index: 2, name: "Green", rgb: Rgb::new(0, 175, 65) },
-    ShvColor { index: 3, name: "Red", rgb: Rgb::new(235, 0, 0) },
-    ShvColor { index: 4, name: "Purple", rgb: Rgb::new(140, 0, 165) },
-    ShvColor { index: 5, name: "Yellow", rgb: Rgb::new(255, 240, 0) },
-    ShvColor { index: 6, name: "Gray", rgb: Rgb::new(128, 128, 128) },
-    ShvColor { index: 7, name: "Light Blue", rgb: Rgb::new(70, 185, 255) },
-    ShvColor { index: 8, name: "Light Green", rgb: Rgb::new(80, 235, 80) },
-    ShvColor { index: 9, name: "Orange", rgb: Rgb::new(255, 130, 0) },
-    ShvColor { index: 10, name: "Pink", rgb: Rgb::new(255, 145, 180) },
-    ShvColor { index: 11, name: "Brown", rgb: Rgb::new(140, 75, 25) },
-    ShvColor { index: 12, name: "White", rgb: Rgb::new(255, 255, 255) },
-    ShvColor { index: 19, name: "Light Red", rgb: Rgb::new(255, 105, 105) },
-    ShvColor { index: 20, name: "Light Purple", rgb: Rgb::new(215, 125, 240) },
-    ShvColor { index: 21, name: "Light Yellow", rgb: Rgb::new(255, 255, 155) },
-    ShvColor { index: 22, name: "Light Gray", rgb: Rgb::new(200, 200, 200) },
-    ShvColor { index: 25, name: "Light Orange", rgb: Rgb::new(255, 175, 95) },
-    ShvColor { index: 26, name: "Light Pink", rgb: Rgb::new(255, 205, 220) },
-    ShvColor { index: 27, name: "Light Brown", rgb: Rgb::new(195, 150, 105) },
-    ShvColor { index: 33, name: "Dark Blue", rgb: Rgb::new(0, 0, 130) },
-    ShvColor { index: 34, name: "Dark Green", rgb: Rgb::new(0, 115, 0) },
-    ShvColor { index: 35, name: "Dark Red", rgb: Rgb::new(140, 0, 0) },
-    ShvColor { index: 36, name: "Dark Purple", rgb: Rgb::new(85, 0, 95) },
-    ShvColor { index: 37, name: "Dark Yellow", rgb: Rgb::new(195, 175, 0) },
-    ShvColor { index: 38, name: "Dark Gray", rgb: Rgb::new(72, 72, 72) },
-    ShvColor { index: 41, name: "Dark Orange", rgb: Rgb::new(195, 75, 0) },
-    ShvColor { index: 42, name: "Dark Pink", rgb: Rgb::new(225, 55, 145) },
-    ShvColor { index: 43, name: "Dark Brown", rgb: Rgb::new(82, 45, 10) },
+    ShvColor {
+        index: 0,
+        name: "Black",
+        rgb: Rgb::new(0, 0, 0),
+    },
+    ShvColor {
+        index: 1,
+        name: "Blue",
+        rgb: Rgb::new(0, 0, 231),
+    },
+    ShvColor {
+        index: 2,
+        name: "Green",
+        rgb: Rgb::new(0, 175, 65),
+    },
+    ShvColor {
+        index: 3,
+        name: "Red",
+        rgb: Rgb::new(235, 0, 0),
+    },
+    ShvColor {
+        index: 4,
+        name: "Purple",
+        rgb: Rgb::new(140, 0, 165),
+    },
+    ShvColor {
+        index: 5,
+        name: "Yellow",
+        rgb: Rgb::new(255, 240, 0),
+    },
+    ShvColor {
+        index: 6,
+        name: "Gray",
+        rgb: Rgb::new(128, 128, 128),
+    },
+    ShvColor {
+        index: 7,
+        name: "Light Blue",
+        rgb: Rgb::new(70, 185, 255),
+    },
+    ShvColor {
+        index: 8,
+        name: "Light Green",
+        rgb: Rgb::new(80, 235, 80),
+    },
+    ShvColor {
+        index: 9,
+        name: "Orange",
+        rgb: Rgb::new(255, 130, 0),
+    },
+    ShvColor {
+        index: 10,
+        name: "Pink",
+        rgb: Rgb::new(255, 145, 180),
+    },
+    ShvColor {
+        index: 11,
+        name: "Brown",
+        rgb: Rgb::new(140, 75, 25),
+    },
+    ShvColor {
+        index: 12,
+        name: "White",
+        rgb: Rgb::new(255, 255, 255),
+    },
+    ShvColor {
+        index: 19,
+        name: "Light Red",
+        rgb: Rgb::new(255, 105, 105),
+    },
+    ShvColor {
+        index: 20,
+        name: "Light Purple",
+        rgb: Rgb::new(215, 125, 240),
+    },
+    ShvColor {
+        index: 21,
+        name: "Light Yellow",
+        rgb: Rgb::new(255, 255, 155),
+    },
+    ShvColor {
+        index: 22,
+        name: "Light Gray",
+        rgb: Rgb::new(200, 200, 200),
+    },
+    ShvColor {
+        index: 25,
+        name: "Light Orange",
+        rgb: Rgb::new(255, 175, 95),
+    },
+    ShvColor {
+        index: 26,
+        name: "Light Pink",
+        rgb: Rgb::new(255, 205, 220),
+    },
+    ShvColor {
+        index: 27,
+        name: "Light Brown",
+        rgb: Rgb::new(195, 150, 105),
+    },
+    ShvColor {
+        index: 33,
+        name: "Dark Blue",
+        rgb: Rgb::new(0, 0, 130),
+    },
+    ShvColor {
+        index: 34,
+        name: "Dark Green",
+        rgb: Rgb::new(0, 115, 0),
+    },
+    ShvColor {
+        index: 35,
+        name: "Dark Red",
+        rgb: Rgb::new(140, 0, 0),
+    },
+    ShvColor {
+        index: 36,
+        name: "Dark Purple",
+        rgb: Rgb::new(85, 0, 95),
+    },
+    ShvColor {
+        index: 37,
+        name: "Dark Yellow",
+        rgb: Rgb::new(195, 175, 0),
+    },
+    ShvColor {
+        index: 38,
+        name: "Dark Gray",
+        rgb: Rgb::new(72, 72, 72),
+    },
+    ShvColor {
+        index: 41,
+        name: "Dark Orange",
+        rgb: Rgb::new(195, 75, 0),
+    },
+    ShvColor {
+        index: 42,
+        name: "Dark Pink",
+        rgb: Rgb::new(225, 55, 145),
+    },
+    ShvColor {
+        index: 43,
+        name: "Dark Brown",
+        rgb: Rgb::new(82, 45, 10),
+    },
 ];
 
 /// Look up an SHV palette entry by its raw color index byte.
 pub fn shv_color_by_index(index: u8) -> Option<ShvColor> {
-    SHV_PALETTE.iter().copied().find(|entry| entry.index == index)
+    SHV_PALETTE
+        .iter()
+        .copied()
+        .find(|entry| entry.index == index)
 }
 
 /// Look up an SHV palette entry by name (case-insensitive, `"grey"` -> `"gray"`).

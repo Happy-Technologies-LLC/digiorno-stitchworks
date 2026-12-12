@@ -626,12 +626,10 @@ fn validate_color_row_boundaries(blob: &[u8], report: &ShvReadbackReport) -> Res
                             seg_idx + 1
                         );
                     }
-                    let dx =
-                        i16::from_be_bytes([records[rec_idx + 1][0], records[rec_idx + 1][1]])
-                            as i32;
-                    let dy =
-                        i16::from_be_bytes([records[rec_idx + 2][0], records[rec_idx + 2][1]])
-                            as i32;
+                    let dx = i16::from_be_bytes([records[rec_idx + 1][0], records[rec_idx + 1][1]])
+                        as i32;
+                    let dy = i16::from_be_bytes([records[rec_idx + 2][0], records[rec_idx + 2][1]])
+                        as i32;
                     x_raw += dx;
                     y_raw += dy;
                     rec_idx += 4;
@@ -718,9 +716,60 @@ pub fn design_from_shv(blob: &[u8]) -> Result<(Design, ShvReadbackReport)> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ShvStep {
+pub enum ShvStepKind {
+    Stitch,
+    Jump,
+    Trim,
+}
+
+impl ShvStepKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stitch => "STITCH",
+            Self::Jump => "JUMP",
+            Self::Trim => "TRIM",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShvStep {
     pub record_number: usize,
     pub point_end: usize,
+    pub stop_index: usize,
+    pub kind: ShvStepKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ColorStopBoundary {
+    pub stop_index: usize,
+    pub start_step: usize,
+    pub end_step: usize,
+    pub start_record: usize,
+    pub end_record: usize,
+}
+
+/// Group decoded SHV steps into contiguous per-stop ranges using 1-based step indices.
+pub fn color_stop_boundaries(steps: &[ShvStep]) -> Vec<ColorStopBoundary> {
+    let mut boundaries: Vec<ColorStopBoundary> = Vec::new();
+    for (idx, step) in steps.iter().enumerate() {
+        let step_num = idx + 1;
+        if let Some(last) = boundaries.last_mut()
+            && last.stop_index == step.stop_index
+        {
+            last.end_step = step_num;
+            last.end_record = step.record_number;
+        } else {
+            boundaries.push(ColorStopBoundary {
+                stop_index: step.stop_index,
+                start_step: step_num,
+                end_step: step_num,
+                start_record: step.record_number,
+                end_record: step.record_number,
+            });
+        }
+    }
+    boundaries
 }
 
 pub(crate) fn decode_stitch_path(
@@ -779,7 +828,7 @@ pub(crate) fn decode_stitch_path(
 
         let a = records[i][0];
         let b = records[i][1];
-        let consumed = if a == 0x80 {
+        let (consumed, kind) = if a == 0x80 {
             if b == 0x01 && i + 3 < records.len() && records[i + 3] == [0x80, 0x02] {
                 let dx = i16::from_be_bytes([records[i + 1][0], records[i + 1][1]]) as i32;
                 let dy = i16::from_be_bytes([records[i + 2][0], records[i + 2][1]]) as i32;
@@ -790,21 +839,21 @@ pub(crate) fn decode_stitch_path(
                     y: -y_raw,
                     command: StitchCommand::Jump,
                 });
-                4
+                (4, ShvStepKind::Jump)
             } else if b == 0x03 {
                 points.push(StitchPoint {
                     x: x_raw,
                     y: -y_raw,
                     command: StitchCommand::Trim,
                 });
-                1
+                (1, ShvStepKind::Trim)
             } else {
                 points.push(StitchPoint {
                     x: x_raw,
                     y: -y_raw,
                     command: StitchCommand::Jump,
                 });
-                1
+                (1, ShvStepKind::Jump)
             }
         } else {
             x_raw += a as i8 as i32;
@@ -814,12 +863,14 @@ pub(crate) fn decode_stitch_path(
                 y: -y_raw,
                 command: StitchCommand::Stitch,
             });
-            1
+            (1, ShvStepKind::Stitch)
         };
 
         steps.push(ShvStep {
             record_number: i + 1,
             point_end: points.len(),
+            stop_index: seg_idx,
+            kind,
         });
         i += consumed;
         seg_records_remaining = seg_records_remaining.saturating_sub(consumed);
@@ -955,8 +1006,14 @@ mod tests {
 
         assert_eq!(decoded.name, "TwoTone");
         assert_eq!(decoded.threads.len(), 2);
-        assert_eq!(decoded.threads[0].shv_color().index, report.color_rows[0].color_index);
-        assert_eq!(decoded.threads[1].shv_color().index, report.color_rows[1].color_index);
+        assert_eq!(
+            decoded.threads[0].shv_color().index,
+            report.color_rows[0].color_index
+        );
+        assert_eq!(
+            decoded.threads[1].shv_color().index,
+            report.color_rows[1].color_index
+        );
         let stats = decoded.stats();
         assert_eq!(stats.stitches, 2);
         assert_eq!(stats.color_changes, 1);
@@ -1201,5 +1258,71 @@ mod tests {
             .map(|r| r.raw_hex.as_str())
             .collect();
         assert_eq!(re_rows, orig_rows);
+    }
+
+    #[test]
+    fn decoded_steps_preserve_stop_boundaries_and_step_kinds() {
+        let threads = vec![
+            Thread::from_parts(Some("#f20000".to_owned()), None, None, None),
+            Thread::from_parts(Some("#0e5fbb".to_owned()), None, None, None),
+        ];
+        let points = vec![
+            StitchPoint {
+                x: 20,
+                y: 10,
+                command: StitchCommand::Jump,
+            },
+            StitchPoint {
+                x: 20,
+                y: 10,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 40,
+                y: 10,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 40,
+                y: 10,
+                command: StitchCommand::ColorChange,
+            },
+            StitchPoint {
+                x: -10,
+                y: -10,
+                command: StitchCommand::Jump,
+            },
+            StitchPoint {
+                x: -10,
+                y: -10,
+                command: StitchCommand::Stitch,
+            },
+            StitchPoint {
+                x: 0,
+                y: 0,
+                command: StitchCommand::End,
+            },
+        ];
+        let design = Design {
+            name: "Boundaries".to_owned(),
+            threads,
+            points,
+        };
+        let blob = build_shv(&design, &ShvOptions::default()).unwrap();
+        let report = validate_generated_shv(&blob).unwrap();
+        let (_, steps) = decode_stitch_path(&blob, &report);
+
+        assert_eq!(steps[0].kind, ShvStepKind::Trim);
+        assert_eq!(steps[1].kind, ShvStepKind::Jump);
+        assert_eq!(steps[2].kind, ShvStepKind::Stitch);
+
+        let boundaries = color_stop_boundaries(&steps);
+        assert_eq!(boundaries.len(), 2);
+        assert_eq!(boundaries[0].stop_index, 0);
+        assert_eq!(boundaries[0].start_step, 1);
+        assert_eq!(boundaries[0].start_record, 1);
+        assert_eq!(boundaries[1].stop_index, 1);
+        assert_eq!(boundaries[1].start_step, boundaries[0].end_step + 1);
+        assert_eq!(boundaries[1].end_step, steps.len());
     }
 }

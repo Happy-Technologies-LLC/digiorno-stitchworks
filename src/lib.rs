@@ -19,6 +19,7 @@ pub mod color;
 pub mod disk;
 pub mod gotek;
 pub mod gui;
+pub(crate) mod gui_theme;
 pub mod inkstitch;
 pub mod model;
 pub mod preview;

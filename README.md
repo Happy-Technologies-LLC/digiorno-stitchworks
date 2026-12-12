@@ -16,7 +16,9 @@ This project focuses on practical interoperability with real Designer 1 hardware
 - Build and inspect 1.44MB FAT12 floppy images for Designer 1 media.
 - Manage Gotek workspaces, slot images, device writes, and verification.
 - Replace a complete Gotek slot or update only Menu 1–4 while preserving the other menus.
-- Preview designs and machine-style graphics in an `egui` desktop app.
+- Preview designs and machine-style graphics in an `egui` desktop app (Designer 1 Studio) with dark/light themes, zoom-aware stitch depth, stitch-length heatmap, preflight diagnostics, 29-color SHV palette remapping, color-stop scrubbing, operator sew-out sheet export, and live folder change detection.
+- Export multi-color vector previews and print-friendly SVG operator sew-out sheets from either JSON or `SHV` inputs.
+- Browse, preview in-canvas, save, or extract files directly from individual Gotek floppy slots.
 
 ## Project Status
 
@@ -45,6 +47,7 @@ Run the combined binary:
 ```bash
 cargo run --bin designer1 -- --help
 cargo run --bin designer1 -- --gui
+cargo run --bin designer1 -- --gui path/to/design.json
 ```
 
 Run the dedicated entrypoints:
@@ -76,17 +79,24 @@ cargo run --bin designer1 -- convert design.json \
   --validation-report design-readback.json
 ```
 
-Inspect normalized design statistics:
+Inspect normalized design statistics, preflight checks, and `.SHV` readback metrics from either `.json` or `.shv`:
 
 ```bash
 cargo run --bin designer1 -- inspect design.json
+cargo run --bin designer1 -- inspect DESIGN01.SHV
 ```
 
-Write an SVG path preview:
+Write a multi-color SVG path preview (with optional jump/hoop overlays) or an operator sew-out sheet from either `.json` or `.shv`:
 
 ```bash
 cargo run --bin designer1 -- preview-svg design.json \
-  --output design-preview.svg
+  --output design-preview.svg \
+  --show-jumps \
+  --hoop 100x100
+
+cargo run --bin designer1 -- preview-svg DESIGN01.SHV \
+  --output sew-out-sheet.svg \
+  --sew-sheet
 ```
 
 Validate a generated `SHV` file:
@@ -159,6 +169,13 @@ Inspect a floppy image:
 cargo run --bin designer1-gotek -- inspect-image blank.img
 ```
 
+Inspect the Designer 1 menu layout and titles on a Gotek slot, or extract all files from a slot into a folder:
+
+```bash
+cargo run --bin designer1-gotek -- inspect-slot /dev/sdX 1
+cargo run --bin designer1-gotek -- extract-slot /dev/sdX 1 --output ./slot-001
+```
+
 The Gotek CLI also supports raw slot reads, single-slot writes, single-slot verification, and `sync` to pack and write changed workspace slots in one step.
 
 ## GUI
@@ -166,16 +183,18 @@ The Gotek CLI also supports raw slot reads, single-slot writes, single-slot veri
 Launch the desktop app with either:
 
 ```bash
-cargo run --bin designer1 -- --gui
+cargo run --bin designer1 -- --gui [PATH]
 ```
 
 or:
 
 ```bash
-cargo run --bin designer1-gui
+cargo run --bin designer1-gui [PATH]
 ```
 
-The GUI is intended as both a working frontend and an inspection surface. It can load designs, preview stitch geometry, show machine-style previews, export disk assets, and help verify what will actually be written to media. Gotek uploads can either replace the complete slot with the existing single-menu layout or replace one selected `MENU_0X` directory while preserving the other menus and root files.
+The GUI is intended as both a working frontend and an inspection surface. It supports opening Ink/Stitch `.json` files, Designer 1 `.shv` files, or 3×2 disk folders (via file picker, startup argument, or drag-and-drop), automatic disk-folder change notifications/auto-reload, dark and light studio themes, preflight diagnostics, 29-color manual SHV palette overrides per stop, operator sew-out sheet SVG export, and direct Gotek slot browsing with in-canvas `.SHV` design preview and extraction.
+
+Canvas shortcuts: `Space` (play/pause stitch order), `←`/`→` and `Shift+←`/`→` (step 1 or 10 stitches), `[`/`]` (previous/next color stop), `H` (cycle RGB / 4bpp / Stitch-Length Heatmap), `G` (1 cm grid), `J` (jumps), `F` (fit/reset view), `1–6` (select slot), and `F5` / `Ctrl+R` (rebuild folder). Gotek uploads can either replace the complete slot with the existing single-menu layout or replace one selected `MENU_0X` directory while preserving the other menus and root files.
 
 ### App updates
 

@@ -133,13 +133,41 @@ impl Thread {
             .or_else(|| self.color.as_deref().and_then(Rgb::parse))
     }
 
+    /// Return the automatic SHV palette color derived from RGB or thread description.
+    pub fn default_shv_color(&self) -> ShvColor {
+        self.resolved_rgb()
+            .map(nearest_shv_color)
+            .or_else(|| self.description.as_deref().and_then(shv_color_by_name))
+            .unwrap_or(SHV_BLACK)
+    }
+
     /// Return the resolved SHV palette color entry for this thread.
     pub fn shv_color(&self) -> ShvColor {
         self.shv_color_index
             .and_then(shv_color_by_index)
-            .or_else(|| self.resolved_rgb().map(nearest_shv_color))
-            .or_else(|| self.description.as_deref().and_then(shv_color_by_name))
-            .unwrap_or(SHV_BLACK)
+            .unwrap_or_else(|| self.default_shv_color())
+    }
+
+    /// Return true when an explicit SHV palette color override differs from the automatic match.
+    pub fn has_shv_override(&self) -> bool {
+        self.shv_color_index
+            .is_some_and(|idx| idx != self.default_shv_color().index)
+    }
+
+    /// Clone this thread with an explicit SHV palette index override.
+    pub fn with_shv_override(&self, index: u8) -> Option<Self> {
+        let color = shv_color_by_index(index)?;
+        let mut next = self.clone();
+        next.shv_color_index = Some(color.index);
+        next.shv_color_name = Some(color.name.to_owned());
+        Some(next)
+    }
+
+    /// Clear any manual SHV color override and revert to the automatic match.
+    pub fn reset_shv_override(&mut self) {
+        let default_color = self.default_shv_color();
+        self.shv_color_index = Some(default_color.index);
+        self.shv_color_name = Some(default_color.name.to_owned());
     }
 
     /// Return the thread's RGB color, falling back to its resolved SHV color.
@@ -317,8 +345,7 @@ impl Design {
                 StitchCommand::Stitch => {
                     let stop = &mut stops[thread_idx];
                     if let Some((px, py)) = prev {
-                        let len_mm =
-                            ((point.x - px) as f64).hypot((point.y - py) as f64) * 0.1;
+                        let len_mm = ((point.x - px) as f64).hypot((point.y - py) as f64) * 0.1;
                         stop.stitch_path_mm += len_mm;
                         max_stitch_mm = max_stitch_mm.max(len_mm);
                         stop.sew_seconds += SECONDS_PER_STITCH
@@ -399,6 +426,213 @@ impl Design {
             stops,
         }
     }
+
+    /// Run Designer 1 machine readiness and stitch-quality preflight checks.
+    pub fn preflight(&self) -> DesignPreflight {
+        let stats = self.stats();
+        let fits_standard_100 =
+            stats.left >= -500 && stats.right <= 500 && stats.bottom >= -500 && stats.top <= 500;
+        let fits_large_150x240 =
+            stats.left >= -750 && stats.right <= 750 && stats.bottom >= -1200 && stats.top <= 1200;
+        let fits_mega_150x360 =
+            stats.left >= -750 && stats.right <= 750 && stats.bottom >= -1800 && stats.top <= 1800;
+
+        let recommended_hoop = if fits_standard_100 {
+            Some("100x100".to_owned())
+        } else if fits_large_150x240 {
+            Some("150x240".to_owned())
+        } else if fits_mega_150x360 {
+            Some("150x360".to_owned())
+        } else {
+            None
+        };
+
+        let mut stop_stitches = vec![0usize; self.threads.len().max(1)];
+        let mut thread_idx = 0usize;
+        let mut prev: Option<(i32, i32)> = None;
+        let mut long_stitch_count_7mm = 0usize;
+        let mut split_stitch_count_12_7mm = 0usize;
+        let mut max_stitch_mm = 0.0_f64;
+        let mut max_stitch_at_mm = None;
+        let mut short_stitch_count_0_3mm = 0usize;
+        let mut dense_knot_clusters = 0usize;
+        let mut short_run = 0usize;
+
+        for point in &self.points {
+            match &point.command {
+                StitchCommand::End => break,
+                StitchCommand::Stitch => {
+                    stop_stitches[thread_idx] += 1;
+                    if let Some((px, py)) = prev {
+                        let dx = (point.x - px).abs();
+                        let dy = (point.y - py).abs();
+                        let len_mm = ((point.x - px) as f64).hypot((point.y - py) as f64) * 0.1;
+                        if len_mm > max_stitch_mm {
+                            max_stitch_mm = len_mm;
+                            max_stitch_at_mm = Some((point.x as f64 * 0.1, point.y as f64 * 0.1));
+                        }
+                        if len_mm > 7.0 {
+                            long_stitch_count_7mm += 1;
+                        }
+                        if dx > 127 || dy > 127 {
+                            split_stitch_count_12_7mm += 1;
+                        }
+                        if len_mm > 0.0 && len_mm < 0.3 {
+                            short_stitch_count_0_3mm += 1;
+                        }
+                        if len_mm < 0.35 {
+                            short_run += 1;
+                            if short_run == 4 {
+                                dense_knot_clusters += 1;
+                            }
+                        } else {
+                            short_run = 0;
+                        }
+                    }
+                    prev = Some((point.x, point.y));
+                }
+                StitchCommand::Jump | StitchCommand::Trim => {
+                    prev = Some((point.x, point.y));
+                    short_run = 0;
+                }
+                StitchCommand::ColorChange | StitchCommand::Stop => {
+                    thread_idx = (thread_idx + 1).min(stop_stitches.len().saturating_sub(1));
+                    prev = None;
+                    short_run = 0;
+                }
+                StitchCommand::Other(_) => {
+                    prev = None;
+                    short_run = 0;
+                }
+            }
+        }
+
+        let total_stitches: usize = stop_stitches.iter().sum();
+        let mut duplicate_adjacent_shv_stops = Vec::new();
+        for k in 1..self.threads.len() {
+            let prev_has = stop_stitches.get(k - 1).copied().unwrap_or(0) > 0;
+            let curr_has = stop_stitches.get(k).copied().unwrap_or(0) > 0;
+            if prev_has
+                && curr_has
+                && self.threads[k - 1].shv_color().index == self.threads[k].shv_color().index
+            {
+                duplicate_adjacent_shv_stops.push(k + 1);
+            }
+        }
+
+        let mut issues = Vec::new();
+        if total_stitches == 0 {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Error,
+                code: "no_stitches".to_owned(),
+                message: "Design contains no stitches.".to_owned(),
+            });
+        }
+        if !fits_mega_150x360 {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Error,
+                code: "exceeds_mega_hoop".to_owned(),
+                message: format!(
+                    "Design ({:.1} × {:.1} mm) exceeds the 150 × 360 mm Mega Hoop.",
+                    stats.width as f64 * 0.1,
+                    stats.height as f64 * 0.1
+                ),
+            });
+        } else if !fits_large_150x240 {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Info,
+                code: "requires_mega_hoop".to_owned(),
+                message: "Requires the multi-position 150 × 360 mm Mega Hoop.".to_owned(),
+            });
+        }
+        if split_stitch_count_12_7mm > 0 {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warning,
+                code: "split_stitches".to_owned(),
+                message: format!(
+                    "{split_stitch_count_12_7mm} stitch(es) exceed 12.7 mm and will be auto-split in SHV."
+                ),
+            });
+        }
+        if long_stitch_count_7mm > 0 {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warning,
+                code: "long_stitches".to_owned(),
+                message: format!(
+                    "{long_stitch_count_7mm} stitch(es) exceed 7.0 mm (max {max_stitch_mm:.1} mm; snag risk)."
+                ),
+            });
+        }
+        if dense_knot_clusters > 0 {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warning,
+                code: "dense_knots".to_owned(),
+                message: format!(
+                    "{dense_knot_clusters} dense cluster(s) of tiny stitches (< 0.35 mm; thread break / bird-nest risk)."
+                ),
+            });
+        }
+        if !duplicate_adjacent_shv_stops.is_empty() {
+            let stop_list = duplicate_adjacent_shv_stops
+                .iter()
+                .map(|s| format!("#{s}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warning,
+                code: "duplicate_shv_stops".to_owned(),
+                message: format!(
+                    "Adjacent thread stop(s) {stop_list} resolve to the same Designer 1 SHV color."
+                ),
+            });
+        }
+
+        DesignPreflight {
+            recommended_hoop,
+            fits_standard_100,
+            fits_large_150x240,
+            fits_mega_150x360,
+            long_stitch_count_7mm,
+            split_stitch_count_12_7mm,
+            max_stitch_mm,
+            max_stitch_at_mm,
+            short_stitch_count_0_3mm,
+            dense_knot_clusters,
+            duplicate_adjacent_shv_stops,
+            issues,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreflightSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightIssue {
+    pub severity: PreflightSeverity,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesignPreflight {
+    pub recommended_hoop: Option<String>,
+    pub fits_standard_100: bool,
+    pub fits_large_150x240: bool,
+    pub fits_mega_150x360: bool,
+    pub long_stitch_count_7mm: usize,
+    pub split_stitch_count_12_7mm: usize,
+    pub max_stitch_mm: f64,
+    pub max_stitch_at_mm: Option<(f64, f64)>,
+    pub short_stitch_count_0_3mm: usize,
+    pub dense_knot_clusters: usize,
+    pub duplicate_adjacent_shv_stops: Vec<usize>,
+    pub issues: Vec<PreflightIssue>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -446,7 +680,7 @@ pub struct DesignStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{Design, StitchCommand, StitchPoint, Thread};
+    use super::{Design, PreflightSeverity, StitchCommand, StitchPoint, Thread};
     use crate::color::Rgb;
 
     #[test]
@@ -459,7 +693,12 @@ mod tests {
 
     #[test]
     fn thread_from_parts_auto_names_and_normalizes_hex() {
-        let thread = Thread::from_parts(Some(" #0E5FBB ".to_owned()), Some("  ".to_owned()), None, None);
+        let thread = Thread::from_parts(
+            Some(" #0E5FBB ".to_owned()),
+            Some("  ".to_owned()),
+            None,
+            None,
+        );
         assert_eq!(thread.rgb, Some(Rgb::new(14, 95, 187)));
         assert_eq!(thread.color.as_deref(), Some("#0e5fbb"));
         assert_eq!(thread.description.as_deref(), Some("Blue"));
@@ -577,5 +816,189 @@ mod tests {
         assert!(m.top_thread_m > m.stitch_path_m);
         assert!((m.bobbin_thread_m - m.top_thread_m * 0.35).abs() < 1e-9);
         assert!((m.total_seconds - (m.sew_seconds + m.color_change_seconds)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn thread_shv_override_round_trips_and_resets() {
+        let base = Thread::from_parts(
+            Some("#f20000".to_owned()),
+            Some("Crimson".to_owned()),
+            None,
+            None,
+        );
+        assert!(!base.has_shv_override());
+        assert_eq!(base.shv_color().index, 3);
+
+        let mut overridden = base.with_shv_override(9).expect("Orange is index 9");
+        assert!(overridden.has_shv_override());
+        assert_eq!(overridden.shv_color().index, 9);
+        assert_eq!(overridden.shv_color().name, "Orange");
+        assert_eq!(overridden.description.as_deref(), Some("Crimson"));
+        assert_eq!(overridden.effective_rgb(), Rgb::new(242, 0, 0));
+
+        assert!(base.with_shv_override(250).is_none());
+
+        overridden.reset_shv_override();
+        assert!(!overridden.has_shv_override());
+        assert_eq!(overridden.shv_color().index, 3);
+    }
+
+    #[test]
+    fn preflight_detects_hoop_limits_long_splits_dense_knots_and_duplicate_stops() {
+        let design = Design {
+            name: "preflight".to_owned(),
+            threads: vec![
+                Thread::from_parts(Some("#f20000".to_owned()), None, None, None),
+                Thread::from_parts(Some("#ec1515".to_owned()), None, None, None),
+            ],
+            points: vec![
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::Jump,
+                },
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 1,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 2,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 3,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 4,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 150,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                }, // 14.6 mm -> long & split
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::ColorChange,
+                },
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 80,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                }, // 8.0 mm -> long
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::End,
+                },
+            ],
+        };
+
+        let preflight = design.preflight();
+        assert_eq!(preflight.recommended_hoop.as_deref(), Some("100x100"));
+        assert!(preflight.fits_standard_100);
+        assert_eq!(preflight.dense_knot_clusters, 1);
+        assert_eq!(preflight.short_stitch_count_0_3mm, 4);
+        assert_eq!(preflight.split_stitch_count_12_7mm, 1);
+        assert_eq!(preflight.long_stitch_count_7mm, 2);
+        assert!((preflight.max_stitch_mm - 14.6).abs() < 1e-6);
+        assert_eq!(preflight.max_stitch_at_mm, Some((15.0, 0.0)));
+        assert_eq!(preflight.duplicate_adjacent_shv_stops, vec![2]);
+        assert!(preflight.issues.iter().any(|i| i.code == "split_stitches"));
+        assert!(preflight.issues.iter().any(|i| i.code == "long_stitches"));
+        assert!(preflight.issues.iter().any(|i| i.code == "dense_knots"));
+        assert!(
+            preflight
+                .issues
+                .iter()
+                .any(|i| i.code == "duplicate_shv_stops")
+        );
+    }
+
+    #[test]
+    fn preflight_recommends_mega_or_rejects_oversize_design() {
+        let mega_only = Design {
+            name: "mega".to_owned(),
+            threads: vec![Thread::from_parts(
+                Some("#000000".to_owned()),
+                None,
+                None,
+                None,
+            )],
+            points: vec![
+                StitchPoint {
+                    x: 0,
+                    y: -1500,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 0,
+                    y: 1500,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::End,
+                },
+            ],
+        };
+        let p_mega = mega_only.preflight();
+        assert_eq!(p_mega.recommended_hoop.as_deref(), Some("150x360"));
+        assert!(!p_mega.fits_large_150x240);
+        assert!(p_mega.fits_mega_150x360);
+        assert!(p_mega.issues.iter().any(|i| i.code == "requires_mega_hoop"));
+
+        let oversize = Design {
+            name: "huge".to_owned(),
+            threads: vec![Thread::from_parts(
+                Some("#000000".to_owned()),
+                None,
+                None,
+                None,
+            )],
+            points: vec![
+                StitchPoint {
+                    x: -800,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 800,
+                    y: 0,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 0,
+                    y: 0,
+                    command: StitchCommand::End,
+                },
+            ],
+        };
+        let p_over = oversize.preflight();
+        assert_eq!(p_over.recommended_hoop, None);
+        assert!(!p_over.fits_mega_150x360);
+        assert!(
+            p_over
+                .issues
+                .iter()
+                .any(|i| i.code == "exceeds_mega_hoop" && i.severity == PreflightSeverity::Error)
+        );
     }
 }

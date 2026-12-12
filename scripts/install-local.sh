@@ -2,6 +2,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
 bin_dir="${BIN_DIR:-$HOME/.local/bin}"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
 app_dir="${APP_DIR:-$data_dir/applications}"
@@ -18,7 +19,7 @@ echo "==> Installing binaries to $bin_dir..."
 mkdir -p "$bin_dir"
 bin_dir="$(cd "$bin_dir" && pwd)"
 for bin in "${bins[@]}"; do
-    install -m 0755 "$root/target/release/$bin" "$bin_dir/$bin.tmp.$$"
+    install -m 0755 "$target_dir/release/$bin" "$bin_dir/$bin.tmp.$$"
     mv -f "$bin_dir/$bin.tmp.$$" "$bin_dir/$bin"
 done
 

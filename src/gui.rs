@@ -1,36 +1,49 @@
+use crate::color::SHV_PALETTE;
 use crate::disk::{
     DiskDesignInput, DiskExportOptions, MHV_PREVIEW_HEIGHT, MHV_PREVIEW_WIDTH, build_menu_assets,
     export_single_menu_disk_from_designs, load_disk_designs, render_mhv_preview_pixels,
 };
 use crate::gotek::{
-    GotekDeviceCandidate, SLOT_COUNT, SlotInspection, create_designer_disk_image,
-    create_updated_designer_menu_image, discover_gotek_devices, gotek_device_paths_match,
-    gotek_slot_count_for_size, inspect_slot, verify_slot, write_slot,
+    GotekDeviceCandidate, SLOT_COUNT, SlotDesignFile, SlotInspection, create_designer_disk_image,
+    create_updated_designer_menu_image, discover_gotek_devices, extract_slot_files,
+    gotek_device_paths_match, gotek_slot_count_for_size, inspect_slot, read_slot, read_slot_file,
+    verify_slot, write_slot,
+};
+use crate::gui_theme::{
+    Density, StudioTheme, accent_badge_frame, apply_studio_visuals, card_frame, hud_frame,
+    segmented_control, segmented_pill,
 };
 use crate::inkstitch::{LoadOptions, load_inkstitch_json_file};
-use crate::model::{Design, DesignStats, InputYAxis, SignatureMode, StitchCommand};
-use crate::preview::{DESIGNER1_PALETTE, design_path_svg, quantized_thread_index};
+use crate::model::{
+    Design, DesignStats, InputYAxis, PreflightSeverity, SignatureMode, StitchCommand, Thread,
+};
+use crate::preview::{
+    DESIGNER1_PALETTE, SvgPreviewOptions, quantized_thread_index, render_design_svg,
+    render_sew_out_sheet_svg,
+};
 use crate::shv::{
-    ShvOptions, ShvReadbackReport, ShvStep, build_shv_with_threads, decode_stitch_path,
-    parse_generated_shv, validate_generated_shv,
+    ShvOptions, ShvReadbackReport, ShvStep, build_shv_with_threads, color_stop_boundaries,
+    decode_stitch_path, parse_generated_shv, validate_generated_shv,
 };
 use crate::updater::{self, PreparedUpdate, UpdateInfo};
 use eframe::egui;
 use egui::{
-    Color32, ColorImage, CornerRadius, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Vec2,
+    Color32, ColorImage, CornerRadius, CursorIcon, Key, Margin, Pos2, Rect, Sense, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use egui_phosphor::regular as icons;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const SETTINGS_DIR: &str = "designer1-rs";
 const SETTINGS_FILE: &str = "gui.toml";
 const GOTEK_INSPECTION_DEBOUNCE: Duration = Duration::from_millis(250);
 const GOTEK_INSPECTION_POLL: Duration = Duration::from_millis(40);
+const FOLDER_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const MAX_RECENT_PATHS: usize = 8;
 const DISK_TITLE_MAX_BYTES: usize = 24;
 const MENU_LABEL_MAX_BYTES: usize = 12;
 const SHV_NAME_MAX_BYTES: usize = 32;
@@ -41,22 +54,116 @@ fn icon_text(icon: &str, size: f32) -> egui::RichText {
     egui::RichText::new(icon).size(size)
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Density {
-    Compact,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CanvasColorMode {
     #[default]
-    Comfortable,
-    Spacious,
+    ThreadRgb,
+    Machine4Bpp,
+    LengthHeatmap,
 }
 
-impl Density {
-    const ALL: [Self; 3] = [Self::Compact, Self::Comfortable, Self::Spacious];
+impl CanvasColorMode {
+    const ALL: [Self; 3] = [Self::ThreadRgb, Self::Machine4Bpp, Self::LengthHeatmap];
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::ThreadRgb => "RGB",
+            Self::Machine4Bpp => "4bpp",
+            Self::LengthHeatmap => "Heatmap",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::ThreadRgb => Self::Machine4Bpp,
+            Self::Machine4Bpp => Self::LengthHeatmap,
+            Self::LengthHeatmap => Self::ThreadRgb,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PlaybackSpeed {
+    Half,
+    #[default]
+    Normal,
+    Fast2x,
+    Fast4x,
+    Fast8x,
+}
+
+impl PlaybackSpeed {
+    const ALL: [Self; 5] = [
+        Self::Half,
+        Self::Normal,
+        Self::Fast2x,
+        Self::Fast4x,
+        Self::Fast8x,
+    ];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Compact => "Compact",
-            Self::Comfortable => "Comfortable",
-            Self::Spacious => "Spacious",
+            Self::Half => "0.5×",
+            Self::Normal => "1×",
+            Self::Fast2x => "2×",
+            Self::Fast4x => "4×",
+            Self::Fast8x => "8×",
+        }
+    }
+
+    fn multiplier(self) -> f64 {
+        match self {
+            Self::Half => 0.5,
+            Self::Normal => 1.0,
+            Self::Fast2x => 2.0,
+            Self::Fast4x => 4.0,
+            Self::Fast8x => 8.0,
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        Self::ALL.into_iter().find(|s| s.label() == trimmed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FolderFileSnapshot {
+    path: PathBuf,
+    modified_ns: Option<u128>,
+    len: u64,
+}
+
+struct StashedFolderWorkspace {
+    disk_root: PathBuf,
+    disk_designs: Vec<DiskDesignInput>,
+    selected_disk_index: Option<usize>,
+    lcd_view: LcdView,
+    folder_snapshot: Vec<FolderFileSnapshot>,
+    folder_changed_on_disk: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GuiSettings {
+    last_open_dir: Option<PathBuf>,
+    density: Density,
+    dark_mode: bool,
+    canvas_backdrop: CanvasBackdrop,
+    auto_reload_folder: bool,
+    playback_speed: PlaybackSpeed,
+    recent_paths: Vec<PathBuf>,
+}
+
+impl Default for GuiSettings {
+    fn default() -> Self {
+        Self {
+            last_open_dir: None,
+            density: Density::default(),
+            dark_mode: true,
+            canvas_backdrop: CanvasBackdrop::LinenLight,
+            auto_reload_folder: false,
+            playback_speed: PlaybackSpeed::Normal,
+            recent_paths: Vec::new(),
         }
     }
 }
@@ -187,6 +294,23 @@ impl CanvasBackdrop {
         }
     }
 
+    fn toml_key(self) -> &'static str {
+        match self {
+            Self::LinenLight => "linen_light",
+            Self::MachineAmber => "machine_amber",
+            Self::DarkSlate => "dark_slate",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "linen_light" | "linen" => Some(Self::LinenLight),
+            "machine_amber" | "amber" => Some(Self::MachineAmber),
+            "dark_slate" | "slate" => Some(Self::DarkSlate),
+            _ => None,
+        }
+    }
+
     fn bg_color(self) -> Color32 {
         match self {
             Self::LinenLight => Color32::from_rgb(248, 250, 252),
@@ -287,19 +411,28 @@ fn window_icon() -> egui::IconData {
 }
 
 pub fn run() -> eframe::Result {
+    run_with_path(None)
+}
+
+pub fn run_with_path(initial_path: Option<PathBuf>) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("designer1-gui")
             .with_icon(window_icon())
-            .with_inner_size([1280.0, 920.0])
-            .with_min_inner_size([900.0, 600.0]),
+            .with_inner_size([1320.0, 920.0])
+            .with_min_inner_size([920.0, 620.0]),
         ..Default::default()
     };
 
     eframe::run_native(
         "Designer 1 Studio",
         options,
-        Box::new(|cc| Ok(Box::new(Designer1App::new(&cc.egui_ctx)))),
+        Box::new(move |cc| {
+            Ok(Box::new(Designer1App::new_with_path(
+                &cc.egui_ctx,
+                initial_path,
+            )))
+        }),
     )
 }
 
@@ -324,7 +457,7 @@ struct Designer1App {
     signature: SignatureMode,
     show_cm_grid: bool,
     show_jumps: bool,
-    preview_4bpp_colors: bool,
+    canvas_color_mode: CanvasColorMode,
     canvas_backdrop: CanvasBackdrop,
     hoop_preset: HoopPreset,
     solo_thread: Option<usize>,
@@ -334,12 +467,22 @@ struct Designer1App {
     canvas_thread_indices: Vec<usize>,
     visible_stitches: usize,
     stitch_playing: bool,
+    playback_speed: PlaybackSpeed,
     last_play_tick: Option<Instant>,
+    canvas_hover_mm: Option<(f32, f32)>,
     path_zoom: f32,
     path_pan: Vec2,
     show_color_debug: bool,
     dark_mode: bool,
     density: Density,
+    auto_reload_folder: bool,
+    persist_settings: bool,
+    recent_paths: Vec<PathBuf>,
+    folder_snapshot: Vec<FolderFileSnapshot>,
+    folder_changed_on_disk: bool,
+    last_folder_poll: Instant,
+    stashed_folder: Option<StashedFolderWorkspace>,
+    gotek_preview_source: Option<(u16, String)>,
     inspector_tab: InspectorTab,
     lcd_view: LcdView,
     show_shortcuts_window: bool,
@@ -398,7 +541,7 @@ impl Default for Designer1App {
             signature: SignatureMode::Official,
             show_cm_grid: true,
             show_jumps: true,
-            preview_4bpp_colors: false,
+            canvas_color_mode: CanvasColorMode::ThreadRgb,
             canvas_backdrop: CanvasBackdrop::LinenLight,
             hoop_preset: HoopPreset::Standard100,
             solo_thread: None,
@@ -408,12 +551,22 @@ impl Default for Designer1App {
             canvas_thread_indices: Vec::new(),
             visible_stitches: 0,
             stitch_playing: false,
+            playback_speed: PlaybackSpeed::Normal,
             last_play_tick: None,
+            canvas_hover_mm: None,
             path_zoom: 1.0,
             path_pan: Vec2::ZERO,
             show_color_debug: false,
             dark_mode: true,
             density: Density::default(),
+            auto_reload_folder: false,
+            persist_settings: false,
+            recent_paths: Vec::new(),
+            folder_snapshot: Vec::new(),
+            folder_changed_on_disk: false,
+            last_folder_poll: Instant::now(),
+            stashed_folder: None,
+            gotek_preview_source: None,
             inspector_tab: InspectorTab::Design,
             lcd_view: LcdView::MhvGrid,
             show_shortcuts_window: false,
@@ -451,35 +604,7 @@ impl Default for Designer1App {
 
 impl eframe::App for Designer1App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.handle_dropped_files(&ctx);
-        self.handle_keyboard_shortcuts(&ctx);
-        self.advance_stitch_playback(&ctx);
-        self.update_gotek_write_job(&ctx);
-        self.update_gotek_slot_inspection(&ctx);
-        self.poll_app_update(&ctx);
-
-        egui::Panel::top("top_bar").show_inside(ui, |ui| {
-            self.show_top_bar(ui);
-        });
-
-        egui::Panel::bottom("status_bar").show_inside(ui, |ui| {
-            self.show_status_bar(ui);
-        });
-
-        egui::Panel::right("inspector")
-            .resizable(true)
-            .default_size(350.0)
-            .size_range(300.0..=480.0)
-            .show_inside(ui, |ui| {
-                self.show_inspector(ui, &ctx);
-            });
-
-        egui::CentralPanel::default().show_inside(ui, |ui| {
-            self.show_central_canvas(ui);
-        });
-
-        self.show_shortcuts_popup(&ctx);
+        self.show_app_ui(ui);
     }
 }
 
@@ -500,41 +625,120 @@ fn build_font_definitions() -> egui::FontDefinitions {
 }
 
 impl Designer1App {
-    fn new(ctx: &egui::Context) -> Self {
+    pub(crate) fn show_app_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let theme = StudioTheme::for_mode(self.dark_mode);
+        self.handle_dropped_files(&ctx);
+        self.handle_keyboard_shortcuts(&ctx);
+        self.advance_stitch_playback(&ctx);
+        self.poll_folder_changes(&ctx);
+        self.update_gotek_write_job(&ctx);
+        self.update_gotek_slot_inspection(&ctx);
+        self.poll_app_update(&ctx);
+
+        egui::Panel::top("top_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.topbar_fill)
+                    .stroke(Stroke::new(1.0, theme.card_stroke))
+                    .inner_margin(Margin::symmetric(10, 6)),
+            )
+            .show_inside(ui, |ui| {
+                self.show_top_bar(ui, &theme);
+            });
+
+        egui::Panel::bottom("status_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.topbar_fill)
+                    .stroke(Stroke::new(1.0, theme.card_stroke))
+                    .inner_margin(Margin::symmetric(10, 5)),
+            )
+            .show_inside(ui, |ui| {
+                self.show_status_bar(ui, &theme);
+            });
+
+        egui::Panel::right("inspector")
+            .resizable(true)
+            .default_size(368.0)
+            .size_range(310.0..=500.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.inspector_fill)
+                    .stroke(Stroke::new(1.0, theme.card_stroke))
+                    .inner_margin(Margin::symmetric(10, 8)),
+            )
+            .show_inside(ui, |ui| {
+                self.show_inspector(ui, &ctx, &theme);
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.recessed_fill)
+                    .inner_margin(Margin::same(6)),
+            )
+            .show_inside(ui, |ui| {
+                self.show_central_canvas(ui, &theme);
+            });
+
+        self.show_drop_overlay(&ctx, &theme);
+        self.show_shortcuts_popup(&ctx);
+    }
+
+    fn new_with_path(ctx: &egui::Context, initial_path: Option<PathBuf>) -> Self {
         ctx.set_fonts(build_font_definitions());
         let mut app = Self::default();
-        app.density = load_density();
+        app.persist_settings = true;
+        let settings = GuiSettings::load();
+        app.density = settings.density;
+        app.dark_mode = settings.dark_mode;
+        app.canvas_backdrop = settings.canvas_backdrop;
+        app.auto_reload_folder = settings.auto_reload_folder;
+        app.playback_speed = settings.playback_speed;
+        app.recent_paths = settings.recent_paths;
+        if let Some(dir) = settings.last_open_dir.as_ref().filter(|p| p.is_dir()) {
+            app.last_open_dir = dir.clone();
+        }
         app.apply_visuals(ctx);
         app.refresh_gotek_devices();
-        if let Some(path) = load_last_open_dir().filter(|path| path.is_dir()) {
-            app.last_open_dir = path.clone();
+        if let Some(path) = initial_path {
+            app.open_path(path);
+        } else if let Some(path) = settings.last_open_dir.filter(|path| path.is_dir()) {
             app.load_folder_on_startup(path);
         }
         app
     }
 
     fn apply_visuals(&self, ctx: &egui::Context) {
-        let (font_size, height, padding, spacing) = match self.density {
-            Density::Compact => (13.0, 18.0, Vec2::new(4.0, 1.0), Vec2::new(8.0, 3.0)),
-            Density::Comfortable => (15.0, 26.0, Vec2::new(8.0, 4.0), Vec2::new(9.0, 5.0)),
-            Density::Spacious => (17.0, 32.0, Vec2::new(10.0, 5.0), Vec2::new(11.0, 7.0)),
+        apply_studio_visuals(ctx, self.dark_mode, self.density);
+    }
+
+    fn save_settings(&self) {
+        if !self.persist_settings {
+            return;
+        }
+        let settings = GuiSettings {
+            last_open_dir: self
+                .last_open_dir
+                .is_dir()
+                .then(|| self.last_open_dir.clone()),
+            density: self.density,
+            dark_mode: self.dark_mode,
+            canvas_backdrop: self.canvas_backdrop,
+            auto_reload_folder: self.auto_reload_folder,
+            playback_speed: self.playback_speed,
+            recent_paths: self.recent_paths.clone(),
         };
-        let visuals = if self.dark_mode {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        ctx.set_visuals(visuals);
-        ctx.global_style_mut(|style| {
-            for text_style in [egui::TextStyle::Body, egui::TextStyle::Button] {
-                if let Some(font) = style.text_styles.get_mut(&text_style) {
-                    font.size = font_size;
-                }
-            }
-            style.spacing.interact_size.y = height;
-            style.spacing.button_padding = padding;
-            style.spacing.item_spacing = spacing;
-        });
+        let _ = settings.save();
+    }
+
+    fn record_recent_path(&mut self, path: &Path) {
+        let path_buf = path.to_path_buf();
+        self.recent_paths.retain(|existing| existing != &path_buf);
+        self.recent_paths.insert(0, path_buf);
+        self.recent_paths.truncate(MAX_RECENT_PATHS);
+        self.save_settings();
     }
 
     fn show_update_section(&mut self, ui: &mut egui::Ui) {
@@ -658,11 +862,7 @@ impl Designer1App {
         }
     }
 
-    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        let Some(path) = dropped.into_iter().find_map(|file| file.path) else {
-            return;
-        };
+    fn open_path(&mut self, path: PathBuf) {
         if path.is_dir() {
             self.load_folder(path);
             return;
@@ -678,6 +878,7 @@ impl Designer1App {
                 if let Some(parent) = path.parent() {
                     self.remember_open_dir(parent);
                 }
+                self.record_recent_path(&path);
                 self.gotek_device_path = path.display().to_string();
                 self.gotek_pending_confirm = None;
                 self.inspector_tab = InspectorTab::Gotek;
@@ -686,15 +887,116 @@ impl Designer1App {
             }
             _ => {
                 self.error = Some(format!(
-                    "Unsupported dropped file: {} (expected folder, .json, .shv, or .img)",
+                    "Unsupported file: {} (expected folder, .json, .shv, or .img)",
                     path.display()
                 ));
             }
         }
     }
 
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        let Some(path) = dropped.into_iter().find_map(|file| file.path) else {
+            return;
+        };
+        self.open_path(path);
+    }
+
+    fn show_drop_overlay(&self, ctx: &egui::Context, theme: &StudioTheme) {
+        let hovered = ctx.input(|i| i.raw.hovered_files.clone());
+        if hovered.is_empty() {
+            return;
+        }
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::new("drop_overlay"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                let painter = ui.painter();
+                painter.rect_filled(
+                    screen,
+                    0.0,
+                    Color32::from_black_alpha(if theme.dark_mode { 140 } else { 100 }),
+                );
+                painter.rect_stroke(
+                    screen.shrink(14.0),
+                    CornerRadius::same(12),
+                    Stroke::new(2.5, theme.accent_fill),
+                    StrokeKind::Inside,
+                );
+                ui.centered_and_justified(|ui| {
+                    hud_frame(theme, 12, Margin::same(20)).show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(icon_text(icons::FOLDER_OPEN, 28.0).color(theme.accent_text));
+                            ui.add_space(6.0);
+                            ui.heading("Drop to open in Designer 1 Studio");
+                            ui.label(
+                                egui::RichText::new("Supports .json, .shv, .img, or a disk folder")
+                                    .weak(),
+                            );
+                            let names = hovered
+                                .iter()
+                                .filter_map(|f| f.path.as_ref())
+                                .filter_map(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().to_string())
+                                .take(3)
+                                .collect::<Vec<_>>();
+                            if !names.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(names.join(", "))
+                                        .monospace()
+                                        .color(theme.accent_text),
+                                );
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    fn poll_folder_changes(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.disk_root.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        if now.duration_since(self.last_folder_poll) < FOLDER_POLL_INTERVAL {
+            ctx.request_repaint_after(
+                FOLDER_POLL_INTERVAL.saturating_sub(now.duration_since(self.last_folder_poll)),
+            );
+            return;
+        }
+        self.last_folder_poll = now;
+        ctx.request_repaint_after(FOLDER_POLL_INTERVAL);
+
+        if self.folder_changed_on_disk && !self.auto_reload_folder {
+            return;
+        }
+        let current = snapshot_folder_json_files(&root);
+        if current != self.folder_snapshot {
+            if self.auto_reload_folder {
+                self.rebuild_current();
+                if self.error.is_none() {
+                    self.status = "Auto-reloaded updated folder.".to_owned();
+                }
+            } else {
+                self.folder_changed_on_disk = true;
+            }
+        }
+    }
+
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let refresh_pressed = self.disk_root.is_some()
+            && ctx.input(|i| {
+                i.key_pressed(Key::F5) || (i.modifiers.command && i.key_pressed(Key::R))
+            });
+        if refresh_pressed {
+            self.rebuild_current();
             return;
         }
         if !self.disk_designs.is_empty() {
@@ -723,11 +1025,69 @@ impl Designer1App {
             if ctx.input(|i| i.key_pressed(Key::J)) {
                 self.show_jumps = !self.show_jumps;
             }
+            if ctx.input(|i| i.key_pressed(Key::H)) {
+                self.canvas_color_mode = self.canvas_color_mode.next();
+            }
             if ctx.input(|i| i.key_pressed(Key::F)) {
                 self.path_zoom = 1.0;
                 self.path_pan = Vec2::ZERO;
             }
+            let step_mag = if ctx.input(|i| i.modifiers.shift) {
+                10isize
+            } else {
+                1isize
+            };
+            if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                self.step_visible_stitches(-step_mag);
+            }
+            if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
+                self.step_visible_stitches(step_mag);
+            }
+            if ctx.input(|i| i.key_pressed(Key::OpenBracket)) {
+                self.jump_to_adjacent_stop(-1);
+            }
+            if ctx.input(|i| i.key_pressed(Key::CloseBracket)) {
+                self.jump_to_adjacent_stop(1);
+            }
         }
+    }
+
+    fn set_visible_stitches_manual(&mut self, target: usize) {
+        let total = self.stitch_steps.len();
+        self.visible_stitches = target.min(total);
+        self.stitch_scrub_pct = if total > 0 {
+            100.0 * self.visible_stitches as f64 / total as f64
+        } else {
+            100.0
+        };
+        self.stitch_playing = false;
+        self.last_play_tick = None;
+    }
+
+    fn step_visible_stitches(&mut self, delta: isize) {
+        let total = self.stitch_steps.len() as isize;
+        let next = (self.visible_stitches as isize + delta).clamp(0, total) as usize;
+        self.set_visible_stitches_manual(next);
+    }
+
+    fn jump_to_adjacent_stop(&mut self, dir: isize) {
+        let boundaries = color_stop_boundaries(&self.stitch_steps);
+        if boundaries.is_empty() {
+            return;
+        }
+        let target = if dir < 0 {
+            boundaries
+                .iter()
+                .rev()
+                .find(|b| b.start_step < self.visible_stitches)
+                .map_or(0, |b| b.start_step)
+        } else {
+            boundaries
+                .iter()
+                .find(|b| b.start_step > self.visible_stitches)
+                .map_or(self.stitch_steps.len(), |b| b.start_step)
+        };
+        self.set_visible_stitches_manual(target);
     }
 
     fn toggle_stitch_playback(&mut self) {
@@ -759,7 +1119,8 @@ impl Designer1App {
             .unwrap_or(0.016)
             .min(0.1);
         self.last_play_tick = Some(now);
-        self.stitch_scrub_pct = (self.stitch_scrub_pct + dt * 22.0).min(100.0);
+        self.stitch_scrub_pct =
+            (self.stitch_scrub_pct + dt * 22.0 * self.playback_speed.multiplier()).min(100.0);
         self.visible_stitches =
             (self.stitch_scrub_pct / 100.0 * self.stitch_steps.len() as f64).round() as usize;
         if self.stitch_scrub_pct >= 100.0 {
@@ -770,9 +1131,13 @@ impl Designer1App {
         }
     }
 
-    fn show_top_bar(&mut self, ui: &mut egui::Ui) {
+    fn show_top_bar(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
         ui.horizontal(|ui| {
-            ui.strong("Designer 1");
+            ui.label(
+                egui::RichText::new("Designer 1")
+                    .strong()
+                    .color(theme.accent_text),
+            );
             ui.separator();
 
             ui.menu_button("Open…", |ui| {
@@ -794,6 +1159,29 @@ impl Designer1App {
                     self.pick_gotek_device_file();
                     self.inspector_tab = InspectorTab::Gotek;
                 }
+                if !self.recent_paths.is_empty() {
+                    ui.separator();
+                    ui.menu_button("Open Recent", |ui| {
+                        let recent = self.recent_paths.clone();
+                        for path in recent {
+                            let label = recent_path_label(&path);
+                            if ui
+                                .button(label)
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                ui.close();
+                                self.open_path(path);
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Clear Recent").clicked() {
+                            self.recent_paths.clear();
+                            self.save_settings();
+                            ui.close();
+                        }
+                    });
+                }
                 if self.design.is_some() || self.disk_root.is_some() {
                     ui.separator();
                     if ui.button("Close Workspace").clicked() {
@@ -803,8 +1191,35 @@ impl Designer1App {
                 }
             });
 
+            if self.stashed_folder.is_some() {
+                let back_btn = egui::Button::new(
+                    egui::RichText::new(format!("{} Return to Folder", icons::ARROW_LEFT))
+                        .strong()
+                        .color(theme.accent_text),
+                )
+                .stroke(Stroke::new(1.0, theme.accent_fill));
+                if ui
+                    .add(back_btn)
+                    .on_hover_text("Return to your stashed local disk folder")
+                    .clicked()
+                {
+                    self.restore_stashed_folder();
+                }
+            }
+
+            let reload_btn = if self.folder_changed_on_disk {
+                egui::Button::new(
+                    egui::RichText::new(format!("{} Reload • Changed", icons::ARROWS_CLOCKWISE))
+                        .strong()
+                        .color(theme.accent_text),
+                )
+                .stroke(Stroke::new(1.0, theme.accent_fill))
+            } else {
+                egui::Button::new("Reload Folder")
+            };
             if ui
-                .add_enabled(self.disk_root.is_some(), egui::Button::new("Reload Folder"))
+                .add_enabled(self.disk_root.is_some(), reload_btn)
+                .on_hover_text("Reload JSON files in the current disk folder (F5 / Ctrl+R)")
                 .clicked()
             {
                 self.rebuild_current();
@@ -830,19 +1245,26 @@ impl Designer1App {
                             .changed()
                         {
                             self.apply_visuals(ui.ctx());
-                            if let Err(err) = save_density(density) {
-                                self.error =
-                                    Some(format!("Could not save interface density: {err}"));
-                            }
+                            self.save_settings();
                             ui.close();
                         }
                     }
                     ui.separator();
-                    self.show_update_section(ui);
-                    ui.separator();
+                    if ui
+                        .checkbox(&mut self.auto_reload_folder, "Auto-reload changed folder")
+                        .on_hover_text(
+                            "Automatically rebuild when JSON files in the open folder change",
+                        )
+                        .changed()
+                    {
+                        self.save_settings();
+                    }
                     if ui.checkbox(&mut self.dark_mode, "Dark mode").changed() {
                         self.apply_visuals(ui.ctx());
+                        self.save_settings();
                     }
+                    ui.separator();
+                    self.show_update_section(ui);
                 });
 
                 let write_label =
@@ -855,9 +1277,9 @@ impl Designer1App {
                 let write_btn = egui::Button::new(
                     egui::RichText::new(write_label)
                         .strong()
-                        .color(Color32::from_rgb(20, 20, 20)),
+                        .color(theme.cta_text),
                 )
-                .fill(Color32::from_rgb(230, 168, 40));
+                .fill(theme.accent_fill);
                 let write_resp = ui.add_enabled(write_ready, write_btn).on_hover_text(
                     if self.inspector_tab == InspectorTab::Gotek {
                         "Write and verify the selected Gotek slot"
@@ -900,12 +1322,22 @@ impl Designer1App {
                     if ui
                         .add_enabled(
                             self.design.is_some(),
-                            egui::Button::new("Export SVG Path Preview…"),
+                            egui::Button::new("Export Multi-Color SVG Preview…"),
                         )
                         .clicked()
                     {
                         ui.close();
                         self.export_svg();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.design.is_some(),
+                            egui::Button::new("Export Operator Sew-Out Sheet (.svg)…"),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_sew_sheet();
                     }
                 });
             });
@@ -913,6 +1345,13 @@ impl Designer1App {
     }
 
     fn source_breadcrumb(&self) -> String {
+        if let Some((slot, path)) = &self.gotek_preview_source {
+            let file = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path);
+            return format!("Slot {slot:03} · {file}");
+        }
         if let Some(root) = &self.disk_root {
             let folder = root
                 .file_name()
@@ -938,26 +1377,18 @@ impl Designer1App {
         "No source open".to_owned()
     }
 
-    fn show_status_bar(&mut self, ui: &mut egui::Ui) {
+    fn show_status_bar(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
         egui::Sides::new().shrink_left().show(
             ui,
             |ui| {
                 let (badge_icon, badge_label, badge_color) = if self.error.is_some() {
-                    (icons::X_CIRCLE, "Error", Color32::from_rgb(220, 65, 65))
+                    (icons::X_CIRCLE, "Error", theme.error_fg)
                 } else if self.gotek_write_job.is_some() {
-                    (
-                        icons::ARROWS_CLOCKWISE,
-                        "Writing",
-                        Color32::from_rgb(59, 130, 246),
-                    )
+                    (icons::ARROWS_CLOCKWISE, "Writing", theme.info_fg)
                 } else if self.gotek_pending_confirm.is_some() {
-                    (icons::WARNING, "Confirm", Color32::from_rgb(234, 179, 8))
+                    (icons::WARNING, "Confirm", theme.warn_fg)
                 } else if self.report.is_some() {
-                    (
-                        icons::CHECK_CIRCLE,
-                        "SHV Validated",
-                        Color32::from_rgb(34, 197, 94),
-                    )
+                    (icons::CHECK_CIRCLE, "SHV Validated", theme.success_fg)
                 } else {
                     (icons::CIRCLE, "Ready", ui.visuals().weak_text_color())
                 };
@@ -972,10 +1403,8 @@ impl Designer1App {
                         self.error = None;
                     }
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&err).color(Color32::from_rgb(220, 65, 65)),
-                        )
-                        .truncate(),
+                        egui::Label::new(egui::RichText::new(&err).color(theme.error_fg))
+                            .truncate(),
                     )
                     .on_hover_text(err);
                 } else {
@@ -984,8 +1413,15 @@ impl Designer1App {
                 }
             },
             |ui| {
+                let coord_text = if let Some((x, y)) = self.canvas_hover_mm {
+                    format!("X {x:+6.1}, Y {y:+6.1} mm")
+                } else {
+                    "X   —  , Y   —   mm".to_owned()
+                };
+                ui.label(egui::RichText::new(coord_text).monospace().weak());
+                ui.separator();
                 ui.label(
-                    egui::RichText::new("1–6 Slot · Space Sim · G Grid · J Jumps · F Fit")
+                    egui::RichText::new("1–6 · Space · ←/→ · [/] · H · F")
                         .monospace()
                         .weak(),
                 );
@@ -1010,9 +1446,13 @@ impl Designer1App {
                         let rows = [
                             ("1 – 6", "Select menu slot 1–6 (Folder mode)"),
                             ("Space", "Play / pause stitch simulation"),
+                            ("← / →", "Step -1 / +1 machine stitch (Shift: ±10)"),
+                            ("[ / ]", "Jump to previous / next color stop"),
                             ("G", "Toggle 1 cm grid"),
                             ("J", "Toggle jump & trim stitch lines"),
+                            ("H", "Cycle color mode (RGB / 4bpp / Heatmap)"),
                             ("F", "Fit design in canvas"),
+                            ("F5 / Ctrl+R", "Reload open disk folder"),
                             ("Drag", "Pan stitch canvas"),
                             ("Scroll", "Cursor-centered zoom"),
                             ("Drop file", "Load .json, .shv, .img, or disk folder"),
@@ -1026,205 +1466,185 @@ impl Designer1App {
             });
     }
 
-    fn show_inspector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.add_space(4.0);
-        ui.columns(2, |cols| {
-            if cols[0]
-                .selectable_label(self.inspector_tab == InspectorTab::Design, "Design")
-                .clicked()
-            {
-                self.inspector_tab = InspectorTab::Design;
-            }
-            let gotek_tab_label = format!("Gotek {:03}", self.gotek_slot);
-            if cols[1]
-                .selectable_label(self.inspector_tab == InspectorTab::Gotek, gotek_tab_label)
-                .clicked()
-            {
-                self.inspector_tab = InspectorTab::Gotek;
-            }
-        });
-        ui.separator();
+    fn show_inspector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, theme: &StudioTheme) {
+        let gotek_tab_label = format!("Gotek {:03}", self.gotek_slot);
+        let tabs = [
+            (InspectorTab::Design, "Design".to_owned()),
+            (InspectorTab::Gotek, gotek_tab_label),
+        ];
+        segmented_control(ui, theme, "inspector_tabs", &mut self.inspector_tab, &tabs);
+        ui.add_space(6.0);
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| match self.inspector_tab {
-                InspectorTab::Design => self.show_design_tab(ui, ctx),
-                InspectorTab::Gotek => self.show_gotek_tab(ui),
+                InspectorTab::Design => self.show_design_tab(ui, ctx, theme),
+                InspectorTab::Gotek => self.show_gotek_tab(ui, theme),
             });
     }
 
-    fn show_design_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn show_design_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, theme: &StudioTheme) {
         if self.design.is_none() {
-            egui::Frame::group(ui.style())
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.strong("No Design Loaded");
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Open an Ink/Stitch JSON, an SHV file, or a disk folder — or inspect Gotek slots in the Gotek tab.",
-                        )
-                        .weak(),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Open Folder…").clicked() {
-                            self.pick_and_load_folder();
-                        }
-                        if ui.button("Open File…").clicked() {
-                            self.pick_and_load_design_file();
-                        }
-                        if ui.button(format!("Gotek {}", icons::ARROW_RIGHT)).clicked() {
-                            self.inspector_tab = InspectorTab::Gotek;
-                        }
-                    });
+            card_frame(theme).show(ui, |ui| {
+                ui.strong("No Design Loaded");
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Open an Ink/Stitch JSON, an SHV file, or a disk folder — or inspect Gotek slots in the Gotek tab.",
+                    )
+                    .weak(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open Folder…").clicked() {
+                        self.pick_and_load_folder();
+                    }
+                    if ui.button("Open File…").clicked() {
+                        self.pick_and_load_design_file();
+                    }
+                    if ui.button(format!("Gotek {}", icons::ARROW_RIGHT)).clicked() {
+                        self.inspector_tab = InspectorTab::Gotek;
+                    }
                 });
+            });
             return;
         }
 
-        self.show_machine_lcd_card(ui, ctx);
+        self.show_machine_lcd_card(ui, ctx, theme);
         ui.add_space(6.0);
-        self.show_design_identity_and_threads_card(ui);
+        self.show_design_identity_and_threads_card(ui, theme);
+        ui.add_space(6.0);
+        self.show_preflight_card(ui, theme);
         ui.add_space(6.0);
         self.show_adjust_and_format_disclosure(ui);
         ui.add_space(4.0);
         self.show_shv_readback_disclosure(ui);
     }
 
-    fn show_machine_lcd_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn show_machine_lcd_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        theme: &StudioTheme,
+    ) {
         let folder_mode = self.disk_root.is_some() && !self.disk_designs.is_empty();
         if !folder_mode && self.lcd_view != LcdView::ShvThumb {
             self.lcd_view = LcdView::ShvThumb;
         }
 
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Machine LCD");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if folder_mode {
-                            for (view, label) in [
-                                (LcdView::ShvThumb, "SHV"),
-                                (LcdView::PhvRoot, "PHV Root"),
-                                (LcdView::MhvGrid, "MHV 3×2"),
-                            ] {
-                                if ui.selectable_label(self.lcd_view == view, label).clicked() {
-                                    self.lcd_view = view;
-                                }
-                            }
-                        } else if let Some(report) = &self.report {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}×{} px · 4bpp",
-                                    report.preview_width, report.preview_height
-                                ))
-                                .monospace()
-                                .weak(),
-                            );
-                        }
+        card_frame(theme).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Machine LCD");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if folder_mode {
+                        let views = [
+                            (LcdView::MhvGrid, "MHV 3×2"),
+                            (LcdView::PhvRoot, "PHV Root"),
+                            (LcdView::ShvThumb, "SHV"),
+                        ];
+                        segmented_pill(ui, theme, "lcd_view_toggle", &mut self.lcd_view, &views);
+                    } else if let Some(report) = &self.report {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}×{} px · 4bpp",
+                                report.preview_width, report.preview_height
+                            ))
+                            .monospace()
+                            .weak(),
+                        );
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            let bezel_fill = Color32::from_rgb(16, 20, 28);
+            egui::Frame::NONE
+                .fill(bezel_fill)
+                .stroke(Stroke::new(1.5_f32, Color32::from_gray(72)))
+                .corner_radius(7.0)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| match self.lcd_view {
+                        LcdView::MhvGrid => self.draw_interactive_mhv_lcd(ui, ctx),
+                        LcdView::PhvRoot => self.draw_interactive_phv_lcd(ui),
+                        LcdView::ShvThumb => self.draw_shv_thumb_lcd(ui, ctx),
                     });
                 });
 
-                ui.add_space(4.0);
-                let bezel_fill = Color32::from_rgb(16, 20, 28);
-                egui::Frame::NONE
-                    .fill(bezel_fill)
-                    .stroke(Stroke::new(1.0_f32, Color32::from_gray(70)))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| match self.lcd_view {
-                            LcdView::MhvGrid => self.draw_interactive_mhv_lcd(ui, ctx),
-                            LcdView::PhvRoot => self.draw_interactive_phv_lcd(ui),
-                            LcdView::ShvThumb => self.draw_shv_thumb_lcd(ui, ctx),
-                        });
+            if folder_mode && self.lcd_view == LcdView::MhvGrid {
+                ui.add_space(6.0);
+                let total = self.disk_designs.len();
+                let active_pos = self.selected_disk_index.map_or(0, |i| i + 1);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Tile {active_pos} of {total}"))
+                            .monospace()
+                            .weak(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_next = self
+                            .selected_disk_index
+                            .is_some_and(|i| i + 1 < self.disk_designs.len());
+                        let can_prev = self.selected_disk_index.is_some_and(|i| i > 0);
+                        if ui
+                            .add_enabled(
+                                can_next,
+                                egui::Button::new(format!("Move {}", icons::CARET_RIGHT)),
+                            )
+                            .on_hover_text("Move design later in the 3×2 menu grid")
+                            .clicked()
+                        {
+                            self.move_selected_disk_design(1);
+                        }
+                        if ui
+                            .add_enabled(
+                                can_prev,
+                                egui::Button::new(format!("{} Move", icons::CARET_LEFT)),
+                            )
+                            .on_hover_text("Move design earlier in the 3×2 menu grid")
+                            .clicked()
+                        {
+                            self.move_selected_disk_design(-1);
+                        }
                     });
-
-                if folder_mode && self.lcd_view == LcdView::MhvGrid {
-                    ui.add_space(4.0);
-                    let total = self.disk_designs.len();
-                    let active_pos = self.selected_disk_index.map_or(0, |i| i + 1);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("Tile {active_pos} of {total}"))
-                                .monospace()
-                                .weak(),
-                        );
+                });
+            } else if folder_mode && self.lcd_view == LcdView::PhvRoot {
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    let title_len = self.disk_title.trim().len().min(DISK_TITLE_MAX_BYTES);
+                    cols[0].horizontal(|ui| {
+                        ui.label("Disk Title");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let can_next = self
-                                .selected_disk_index
-                                .is_some_and(|i| i + 1 < self.disk_designs.len());
-                            let can_prev = self.selected_disk_index.is_some_and(|i| i > 0);
-                            if ui
-                                .add_enabled(
-                                    can_next,
-                                    egui::Button::new(format!("Move {}", icons::CARET_RIGHT)),
-                                )
-                                .on_hover_text("Move design later in the 3×2 menu grid")
-                                .clicked()
-                            {
-                                self.move_selected_disk_design(1);
-                            }
-                            if ui
-                                .add_enabled(
-                                    can_prev,
-                                    egui::Button::new(format!("{} Move", icons::CARET_LEFT)),
-                                )
-                                .on_hover_text("Move design earlier in the 3×2 menu grid")
-                                .clicked()
-                            {
-                                self.move_selected_disk_design(-1);
-                            }
-                        });
-                    });
-                } else if folder_mode && self.lcd_view == LcdView::PhvRoot {
-                    ui.add_space(4.0);
-                    ui.columns(2, |cols| {
-                        let title_len = self.disk_title.trim().len().min(DISK_TITLE_MAX_BYTES);
-                        cols[0].horizontal(|ui| {
-                            ui.label("Disk Title");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{title_len}/{DISK_TITLE_MAX_BYTES}"
-                                        ))
-                                        .monospace()
-                                        .weak(),
-                                    );
-                                },
+                            ui.label(
+                                egui::RichText::new(format!("{title_len}/{DISK_TITLE_MAX_BYTES}"))
+                                    .monospace()
+                                    .weak(),
                             );
                         });
-                        cols[0].add(
-                            egui::TextEdit::singleline(&mut self.disk_title)
-                                .char_limit(DISK_TITLE_MAX_BYTES),
-                        );
+                    });
+                    cols[0].add(
+                        egui::TextEdit::singleline(&mut self.disk_title)
+                            .char_limit(DISK_TITLE_MAX_BYTES),
+                    );
 
-                        let menu_len = self.menu_label.trim().len().min(MENU_LABEL_MAX_BYTES);
-                        cols[1].horizontal(|ui| {
-                            ui.label("Menu 1 Label");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{menu_len}/{MENU_LABEL_MAX_BYTES}"
-                                        ))
-                                        .monospace()
-                                        .weak(),
-                                    );
-                                },
+                    let menu_len = self.menu_label.trim().len().min(MENU_LABEL_MAX_BYTES);
+                    cols[1].horizontal(|ui| {
+                        ui.label("Menu 1 Label");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{menu_len}/{MENU_LABEL_MAX_BYTES}"))
+                                    .monospace()
+                                    .weak(),
                             );
                         });
-                        cols[1].add(
-                            egui::TextEdit::singleline(&mut self.menu_label)
-                                .char_limit(MENU_LABEL_MAX_BYTES),
-                        );
                     });
-                }
-            });
+                    cols[1].add(
+                        egui::TextEdit::singleline(&mut self.menu_label)
+                            .char_limit(MENU_LABEL_MAX_BYTES),
+                    );
+                });
+            }
+        });
     }
 
     fn draw_interactive_mhv_lcd(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1274,6 +1694,36 @@ impl Designer1App {
 
         let tile_w = draw_rect.width() / 3.0;
         let tile_h = draw_rect.height() / 2.0;
+        let hover_pos = if response.hovered() {
+            ui.input(|i| i.pointer.hover_pos())
+                .filter(|pos| draw_rect.contains(*pos))
+        } else {
+            None
+        };
+        if let Some(pos) = hover_pos {
+            let col = ((pos.x - draw_rect.left()) / tile_w).clamp(0.0, 2.0) as usize;
+            let row = ((pos.y - draw_rect.top()) / tile_h).clamp(0.0, 1.0) as usize;
+            let idx = row * 3 + col;
+            if idx < self.disk_designs.len() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                if Some(idx) != self.selected_disk_index {
+                    let hover_rect = Rect::from_min_size(
+                        Pos2::new(
+                            draw_rect.left() + col as f32 * tile_w,
+                            draw_rect.top() + row as f32 * tile_h,
+                        ),
+                        Vec2::new(tile_w, tile_h),
+                    )
+                    .shrink(2.0);
+                    painter.rect_stroke(
+                        hover_rect,
+                        2.0,
+                        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(242, 186, 68, 185)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
         if let Some(selected) = self.selected_disk_index {
             let col = (selected % 3) as f32;
             let row = (selected / 3) as f32;
@@ -1342,6 +1792,11 @@ impl Designer1App {
 
         let top_start = div_y + 12.0;
         let row_h = ((rect.bottom() - top_start - 10.0) / 4.0).max(24.0);
+        let hover_pos = if response.hovered() {
+            ui.input(|i| i.pointer.hover_pos())
+        } else {
+            None
+        };
         let mut clicked_menu = None;
         for idx in 1..=4u8 {
             let y0 = top_start + (idx - 1) as f32 * row_h;
@@ -1350,18 +1805,21 @@ impl Designer1App {
                 Vec2::new(rect.width() - 28.0, (row_h - 8.0).max(18.0)),
             );
             let is_active = self.phv_selected_menu == idx;
+            let is_hovered = hover_pos.is_some_and(|pos| btn_rect.contains(pos));
+            if is_hovered {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
             let fill = if is_active {
                 mhv_preview_color(9)
             } else {
                 mhv_preview_color(0)
             };
-            painter.rect(
-                btn_rect,
-                2.0,
-                fill,
-                Stroke::new(1.5_f32, mhv_preview_color(5)),
-                StrokeKind::Inside,
-            );
+            let stroke = if is_hovered && !is_active {
+                Stroke::new(1.8_f32, Color32::WHITE)
+            } else {
+                Stroke::new(1.5_f32, mhv_preview_color(5))
+            };
+            painter.rect(btn_rect, 2.0, fill, stroke, StrokeKind::Inside);
             let menu_name = if idx == 1 {
                 if self.menu_label.trim().is_empty() {
                     "MENU 1".to_owned()
@@ -1440,136 +1898,153 @@ impl Designer1App {
         );
     }
 
-    fn show_design_identity_and_threads_card(&mut self, ui: &mut egui::Ui) {
+    fn show_design_identity_and_threads_card(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
         let Some(design) = self.design.clone() else {
             return;
         };
         let stats = design.stats();
         let slot_badge = self.active_slot_badge();
+        let boundaries = color_stop_boundaries(&self.stitch_steps);
 
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(230, 168, 40, 35))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(230, 168, 40)))
-                        .corner_radius(4.0)
-                        .inner_margin(egui::Margin::symmetric(6, 3))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(slot_badge)
-                                    .monospace()
-                                    .strong()
-                                    .color(Color32::from_rgb(235, 178, 56)),
-                            );
-                        });
-                    let name_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.name_override)
-                            .desired_width(f32::INFINITY)
-                            .char_limit(SHV_NAME_MAX_BYTES)
-                            .hint_text("Internal SHV design name"),
+        let mut pending_remap: Option<(usize, Option<u8>)> = None;
+        let mut pending_reset_all = false;
+        let mut pending_jump_step: Option<usize> = None;
+
+        card_frame(theme).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                accent_badge_frame(theme).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(slot_badge)
+                            .monospace()
+                            .strong()
+                            .color(theme.accent_text),
                     );
-                    if name_resp.changed() {
-                        self.apply_name_override_change();
-                    }
                 });
-
-                ui.add_space(4.0);
-                let metrics = design.stitch_metrics();
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} × {} mm · {} stitches · {} jumps",
-                        mm(stats.width),
-                        mm(stats.height),
-                        stats.stitches,
-                        stats.jumps
-                    ))
-                    .monospace()
-                    .weak(),
+                let name_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.name_override)
+                        .desired_width(f32::INFINITY)
+                        .char_limit(SHV_NAME_MAX_BYTES)
+                        .hint_text("Internal SHV design name"),
                 );
-                let est_summary = format!(
-                    "{} ~{} · {} {:.1} m top ({:.1} m bob) · avg {:.1} mm",
-                    icons::CLOCK,
-                    format_duration(metrics.total_seconds),
-                    icons::YARN,
+                if name_resp.changed() {
+                    self.apply_name_override_change();
+                }
+            });
+
+            ui.add_space(5.0);
+            let metrics = design.stitch_metrics();
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} × {} mm · {} stitches · {} jumps",
+                    mm(stats.width),
+                    mm(stats.height),
+                    stats.stitches,
+                    stats.jumps
+                ))
+                .monospace()
+                .weak(),
+            );
+            let est_summary = format!(
+                "{} ~{} · {} {:.1} m top ({:.1} m bob) · avg {:.1} mm",
+                icons::CLOCK,
+                format_duration(metrics.total_seconds),
+                icons::YARN,
+                metrics.top_thread_m,
+                metrics.bobbin_thread_m,
+                metrics.avg_stitch_mm,
+            );
+            ui.label(egui::RichText::new(est_summary).monospace().weak())
+                .on_hover_text(format!(
+                    "Estimated sew time: ~{} (~600 SPM) + ~{} ({} thread change(s) @ 45s)\n\
+                     Top thread: {:.1} m ({:.1} yd) · Bobbin thread: {:.1} m ({:.1} yd)\n\
+                     Stitch length: avg {:.2} mm · max {:.2} mm",
+                    format_duration(metrics.sew_seconds),
+                    format_duration(metrics.color_change_seconds),
+                    metrics.color_changes,
                     metrics.top_thread_m,
+                    meters_to_yards(metrics.top_thread_m),
                     metrics.bobbin_thread_m,
+                    meters_to_yards(metrics.bobbin_thread_m),
                     metrics.avg_stitch_mm,
-                );
-                ui.label(egui::RichText::new(est_summary).monospace().weak())
-                    .on_hover_text(format!(
-                        "Estimated sew time: ~{} (~600 SPM) + ~{} ({} thread change(s) @ 45s)\n\
-                         Top thread: {:.1} m ({:.1} yd) · Bobbin thread: {:.1} m ({:.1} yd)\n\
-                         Stitch length: avg {:.2} mm · max {:.2} mm",
-                        format_duration(metrics.sew_seconds),
-                        format_duration(metrics.color_change_seconds),
-                        metrics.color_changes,
-                        metrics.top_thread_m,
-                        meters_to_yards(metrics.top_thread_m),
-                        metrics.bobbin_thread_m,
-                        meters_to_yards(metrics.bobbin_thread_m),
-                        metrics.avg_stitch_mm,
-                        metrics.max_stitch_mm,
-                    ));
+                    metrics.max_stitch_mm,
+                ));
 
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Thread Stops (click to solo)").weak());
+            ui.add_space(6.0);
+            let any_override = design.threads.iter().any(Thread::has_shv_override);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Thread Stops (click to solo)").weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.solo_thread.is_some() && ui.small_button("Show all").clicked() {
                         self.solo_thread = None;
                     }
+                    if any_override
+                        && ui
+                            .small_button("Reset colors")
+                            .on_hover_text("Revert all manual SHV color overrides to automatic")
+                            .clicked()
+                    {
+                        pending_reset_all = true;
+                    }
                 });
-                ui.add_space(2.0);
+            });
+            ui.add_space(3.0);
 
-                if design.threads.is_empty() {
-                    ui.label("No threads.");
-                    return;
-                }
-                let swatch_stroke =
-                    Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.fg_stroke.color);
-                ui.horizontal_wrapped(|ui| {
-                    for (idx, thread) in design.threads.iter().enumerate() {
-                        let shv_color = thread.shv_color();
-                        let rgb = thread.effective_rgb();
-                        let source_color = Color32::from_rgb(rgb.r, rgb.g, rgb.b);
-                        let q_color = mhv_preview_color(quantized_thread_index(&design, idx));
-                        let stop = metrics.stops.get(idx);
-                        let count = stop.map_or(0, |s| s.stitches);
-                        let is_solo = self.solo_thread == Some(idx);
+            if design.threads.is_empty() {
+                ui.label("No threads.");
+                return;
+            }
+            let swatch_stroke =
+                Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.fg_stroke.color);
 
-                        let frame = if is_solo {
-                            egui::Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(230, 168, 40, 36))
-                                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(230, 168, 40)))
-                                .corner_radius(6.0)
-                                .inner_margin(egui::Margin::symmetric(6, 3))
-                        } else {
-                            egui::Frame::NONE
-                                .fill(ui.visuals().widgets.inactive.bg_fill)
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    ui.visuals().widgets.noninteractive.bg_stroke.color,
-                                ))
-                                .corner_radius(6.0)
-                                .inner_margin(egui::Margin::symmetric(6, 3))
-                        };
+            for (idx, thread) in design.threads.iter().enumerate() {
+                let shv_color = thread.shv_color();
+                let auto_color = thread.default_shv_color();
+                let is_overridden = thread.has_shv_override();
+                let rgb = thread.effective_rgb();
+                let source_color = Color32::from_rgb(rgb.r, rgb.g, rgb.b);
+                let q_color = mhv_preview_color(quantized_thread_index(&design, idx));
+                let stop = metrics.stops.get(idx);
+                let count = stop.map_or(0, |s| s.stitches);
+                let is_solo = self.solo_thread == Some(idx);
 
-                        let chip_resp = frame
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    paint_color_dot(ui, source_color, swatch_stroke);
-                                    ui.label(egui::RichText::new(icons::ARROW_RIGHT).weak());
-                                    paint_color_dot(ui, q_color, swatch_stroke);
-                                    ui.label(thread.display_name());
-                                    ui.label(
-                                        egui::RichText::new(format!("{count}")).monospace().weak(),
-                                    );
-                                });
+                let boundary = boundaries.iter().find(|b| {
+                    self.canvas_thread_indices
+                        .get(b.stop_index)
+                        .copied()
+                        .unwrap_or(b.stop_index)
+                        == idx
+                });
+
+                let row_frame = if is_solo {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(230, 168, 40, 36))
+                        .stroke(Stroke::new(1.2_f32, theme.accent_fill))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                } else {
+                    egui::Frame::NONE
+                        .fill(theme.recessed_fill)
+                        .stroke(Stroke::new(1.0_f32, theme.card_stroke))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                };
+
+                row_frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let solo_resp = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                paint_color_dot(ui, source_color, swatch_stroke);
+                                let mut name_text =
+                                    egui::RichText::new(thread.display_name());
+                                if is_solo {
+                                    name_text = name_text.strong();
+                                }
+                                ui.add(egui::Label::new(name_text).truncate());
                             })
                             .response
-                            .interact(Sense::click());
+                            .interact(Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
 
                         let source_hex = thread
                             .resolved_rgb()
@@ -1578,9 +2053,9 @@ impl Designer1App {
                             .unwrap_or_else(|| shv_color.rgb.to_hex());
                         let stop_sew = stop.map_or(0.0, |s| s.sew_seconds);
                         let stop_top_m = stop.map_or(0.0, |s| s.top_thread_m);
-                        let chip_resp = chip_resp.on_hover_text(format!(
-                            "Stop #{}: {} · Source {} · SHV {} ({})\n\
-                             {} stitches · ~{} sew · {:.2} m ({:.1} yd) top thread",
+                        let solo_resp = solo_resp.on_hover_text(format!(
+                            "Stop #{}: {} · Source {} · SHV #{} ({})\n\
+                             {} stitches · ~{} sew · {:.2} m ({:.1} yd) top thread\nClick to solo/unsolo",
                             idx + 1,
                             thread.display_name(),
                             source_hex,
@@ -1591,12 +2066,213 @@ impl Designer1App {
                             stop_top_m,
                             meters_to_yards(stop_top_m),
                         ));
-                        if chip_resp.clicked() {
+                        if solo_resp.clicked() {
                             self.solo_thread = if is_solo { None } else { Some(idx) };
                         }
-                    }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let shv_btn_label = if is_overridden {
+                                format!("{} #{}*", shv_color.name, shv_color.index)
+                            } else {
+                                format!("#{}", shv_color.index)
+                            };
+                            let picker_btn = egui::Button::new(
+                                egui::RichText::new(format!("{shv_btn_label} {}", icons::CARET_DOWN))
+                                    .monospace(),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(
+                                q_color.r(),
+                                q_color.g(),
+                                q_color.b(),
+                                if theme.dark_mode { 48 } else { 42 },
+                            ))
+                            .stroke(Stroke::new(
+                                1.0,
+                                if is_overridden {
+                                    theme.accent_fill
+                                } else {
+                                    theme.card_stroke
+                                },
+                            ));
+                            let picker_resp = ui
+                                .add(picker_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "SHV #{} ({}) — click to remap across all 29 Designer 1 thread colors",
+                                    shv_color.index, shv_color.name
+                                ));
+                            egui::Popup::menu(&picker_resp).show(|ui| {
+                                ui.set_min_width(210.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Stop #{} Designer 1 SHV Color",
+                                        idx + 1
+                                    ))
+                                    .strong(),
+                                );
+                                if is_overridden
+                                    && ui
+                                        .button(format!(
+                                            "Reset to auto (#{} {})",
+                                            auto_color.index, auto_color.name
+                                        ))
+                                        .clicked()
+                                {
+                                    pending_remap = Some((idx, None));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                egui::ScrollArea::vertical()
+                                    .max_height(260.0)
+                                    .show(ui, |ui| {
+                                        for entry in SHV_PALETTE {
+                                            let selected = entry.index == shv_color.index;
+                                            let row_resp = ui
+                                                .horizontal(|ui| {
+                                                    let swatch = Color32::from_rgb(
+                                                        entry.rgb.r,
+                                                        entry.rgb.g,
+                                                        entry.rgb.b,
+                                                    );
+                                                    paint_color_dot(ui, swatch, swatch_stroke);
+                                                    let label = format!(
+                                                        "#{:02} {}",
+                                                        entry.index, entry.name
+                                                    );
+                                                    ui.selectable_label(selected, label)
+                                                })
+                                                .inner;
+                                            if row_resp.clicked() {
+                                                pending_remap = Some((idx, Some(entry.index)));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                            });
+
+                            if let Some(b) = boundary {
+                                if ui
+                                    .small_button(
+                                        egui::RichText::new(format!("@{}", b.start_record))
+                                            .monospace()
+                                            .color(theme.accent_text),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(format!(
+                                        "Scrub playhead to start of stop #{} (record {})",
+                                        idx + 1,
+                                        b.start_record
+                                    ))
+                                    .clicked()
+                                {
+                                    pending_jump_step = Some(b.start_step);
+                                }
+                            }
+
+                            ui.label(egui::RichText::new(format!("{count}")).monospace().weak());
+                        });
+                    });
+                });
+                ui.add_space(3.0);
+            }
+        });
+
+        if pending_reset_all {
+            self.reset_all_thread_overrides();
+        } else if let Some((idx, shv_idx)) = pending_remap {
+            self.remap_thread_shv_color(idx, shv_idx);
+        }
+        if let Some(step) = pending_jump_step {
+            self.set_visible_stitches_manual(step);
+        }
+    }
+
+    fn show_preflight_card(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        let Some(design) = &self.design else {
+            return;
+        };
+        let preflight = design.preflight();
+        let metrics = design.stitch_metrics();
+
+        let err_count = preflight
+            .issues
+            .iter()
+            .filter(|i| i.severity == PreflightSeverity::Error)
+            .count();
+        let warn_count = preflight
+            .issues
+            .iter()
+            .filter(|i| i.severity == PreflightSeverity::Warning)
+            .count();
+
+        card_frame(theme).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Machine Preflight");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (label, color) = if err_count > 0 {
+                        (
+                            format!("{} {err_count} error(s)", icons::X_CIRCLE),
+                            theme.error_fg,
+                        )
+                    } else if warn_count > 0 {
+                        (
+                            format!("{} {warn_count} warning(s)", icons::WARNING),
+                            theme.warn_fg,
+                        )
+                    } else {
+                        (
+                            format!("{} Machine Ready", icons::CHECK_CIRCLE),
+                            theme.success_fg,
+                        )
+                    };
+                    ui.colored_label(color, egui::RichText::new(label).strong());
                 });
             });
+
+            ui.add_space(4.0);
+            let hoop_text = preflight
+                .recommended_hoop
+                .as_deref()
+                .map(|h| format!("Fits {h} mm"))
+                .unwrap_or_else(|| "Exceeds 150×360 mm".to_owned());
+            ui.label(
+                egui::RichText::new(format!(
+                    "{hoop_text} · max {:.1} mm · avg {:.1} mm",
+                    preflight.max_stitch_mm, metrics.avg_stitch_mm
+                ))
+                .monospace()
+                .weak(),
+            );
+
+            for issue in &preflight.issues {
+                ui.add_space(3.0);
+                let (icon, color) = match issue.severity {
+                    PreflightSeverity::Error => (icons::X_CIRCLE, theme.error_fg),
+                    PreflightSeverity::Warning => (icons::WARNING, theme.warn_fg),
+                    PreflightSeverity::Info => (icons::INFO, theme.info_fg),
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(color, icon);
+                    ui.colored_label(color, &issue.message);
+                });
+            }
+
+            if (preflight.long_stitch_count_7mm > 0
+                || preflight.split_stitch_count_12_7mm > 0
+                || preflight.dense_knot_clusters > 0)
+                && self.canvas_color_mode != CanvasColorMode::LengthHeatmap
+            {
+                ui.add_space(4.0);
+                if ui
+                    .small_button(format!("{} Inspect Length Heatmap", icons::GAUGE))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.canvas_color_mode = CanvasColorMode::LengthHeatmap;
+                }
+            }
+        });
     }
 
     fn show_adjust_and_format_disclosure(&mut self, ui: &mut egui::Ui) {
@@ -1771,9 +2447,9 @@ impl Designer1App {
             });
     }
 
-    fn show_gotek_tab(&mut self, ui: &mut egui::Ui) {
+    fn show_gotek_tab(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
         if let Some(warning) = &self.gotek_discovery_warning {
-            ui.label(warning);
+            ui.colored_label(theme.warn_fg, warning);
         }
         let mut inspect_delay = None;
         let mut selected_slot = None;
@@ -1781,183 +2457,269 @@ impl Designer1App {
         let mut start_empty_scan = false;
         let mut cancel_empty_scan = false;
 
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Device / Bank");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Browse…").clicked() {
-                            self.pick_gotek_device_file();
+        card_frame(theme).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Device / Bank");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Browse…").clicked() {
+                        self.pick_gotek_device_file();
+                    }
+                    if ui
+                        .small_button(icon_text(icons::ARROWS_CLOCKWISE, COMPACT_ICON_SIZE))
+                        .on_hover_text("Refresh Gotek devices")
+                        .clicked()
+                    {
+                        self.refresh_gotek_devices();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            if self.gotek_devices.is_empty() {
+                ui.label(egui::RichText::new("No initialized Gotek USB devices detected.").weak());
+            } else {
+                let selected = self
+                    .gotek_devices
+                    .iter()
+                    .find(|candidate| {
+                        gotek_device_paths_match(
+                            &candidate.path,
+                            Path::new(self.gotek_device_path.trim()),
+                        )
+                    })
+                    .map(|candidate| candidate.label.clone())
+                    .unwrap_or_else(|| "Select device…".to_owned());
+                egui::ComboBox::from_id_salt("gotek_device")
+                    .width(ui.available_width())
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for candidate in self.gotek_devices.clone() {
+                            if ui
+                                .selectable_label(
+                                    gotek_device_paths_match(
+                                        &candidate.path,
+                                        Path::new(self.gotek_device_path.trim()),
+                                    ),
+                                    &candidate.label,
+                                )
+                                .clicked()
+                            {
+                                self.gotek_device_path = candidate.path.display().to_string();
+                                inspect_delay = Some(GOTEK_INSPECTION_DEBOUNCE);
+                            }
                         }
+                    });
+            }
+
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.gotek_device_path)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("/dev/sdX, \\\\.\\PhysicalDriveN, or bank.img"),
+            );
+            if response.changed() {
+                inspect_delay = Some(GOTEK_INSPECTION_DEBOUNCE);
+            } else if response.lost_focus() {
+                inspect_delay = Some(Duration::ZERO);
+            }
+        });
+
+        ui.add_space(6.0);
+        let slot_limit = self.gotek_slot_limit();
+        card_frame(theme).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Slot");
+                if ui
+                    .add_enabled(
+                        self.gotek_slot > 0,
+                        egui::Button::new(icon_text(icons::CARET_LEFT, COMPACT_ICON_SIZE)),
+                    )
+                    .on_hover_text("Previous slot")
+                    .clicked()
+                {
+                    selected_slot = Some(self.gotek_slot - 1);
+                }
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.gotek_slot)
+                            .range(0..=slot_limit.saturating_sub(1)),
+                    )
+                    .changed()
+                {
+                    inspect_delay = Some(GOTEK_INSPECTION_DEBOUNCE);
+                }
+                if ui
+                    .add_enabled(
+                        self.gotek_slot + 1 < slot_limit,
+                        egui::Button::new(icon_text(icons::CARET_RIGHT, COMPACT_ICON_SIZE)),
+                    )
+                    .on_hover_text("Next slot")
+                    .clicked()
+                {
+                    selected_slot = Some(self.gotek_slot + 1);
+                }
+                if ui
+                    .small_button(icon_text(icons::ARROWS_CLOCKWISE, COMPACT_ICON_SIZE))
+                    .on_hover_text("Reload slot, ignoring cache")
+                    .clicked()
+                {
+                    force_inspect = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(scan) = &self.gotek_empty_scan {
+                        if ui.small_button("Stop").clicked() {
+                            cancel_empty_scan = true;
+                        }
+                        ui.label(egui::RichText::new(format!("{}…", scan.checked)).weak());
+                    } else if ui
+                        .small_button(format!("Next Empty {}", icons::SKIP_FORWARD))
+                        .on_hover_text(
+                            "Find the next unformatted, non-Designer, or design-free slot.",
+                        )
+                        .clicked()
+                    {
+                        start_empty_scan = true;
+                    }
+                });
+            });
+
+            // Hardware-style 8-slot page minimap (4 x 2 mini-cards)
+            if let Some(device) = self.current_gotek_device() {
+                ui.add_space(6.0);
+                let page_start = (self.gotek_slot / 8) * 8;
+                let page_end = (page_start + 8).min(slot_limit);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Slots {:03}–{:03}",
+                            page_start,
+                            page_end.saturating_sub(1)
+                        ))
+                        .monospace()
+                        .weak(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let has_next_page = page_start + 8 < slot_limit;
                         if ui
-                            .small_button(icon_text(icons::ARROWS_CLOCKWISE, COMPACT_ICON_SIZE))
-                            .on_hover_text("Refresh Gotek devices")
+                            .add_enabled(
+                                has_next_page,
+                                egui::Button::new(icon_text(
+                                    icons::CARET_DOUBLE_RIGHT,
+                                    COMPACT_ICON_SIZE,
+                                )),
+                            )
+                            .on_hover_text("Next 8 slots")
                             .clicked()
                         {
-                            self.refresh_gotek_devices();
+                            selected_slot =
+                                Some((page_start + 8).min(slot_limit.saturating_sub(1)));
+                        }
+                        if ui
+                            .add_enabled(
+                                page_start >= 8,
+                                egui::Button::new(icon_text(
+                                    icons::CARET_DOUBLE_LEFT,
+                                    COMPACT_ICON_SIZE,
+                                )),
+                            )
+                            .on_hover_text("Previous 8 slots")
+                            .clicked()
+                        {
+                            selected_slot = Some(page_start.saturating_sub(8));
                         }
                     });
                 });
                 ui.add_space(4.0);
 
-                if self.gotek_devices.is_empty() {
-                    ui.label(
-                        egui::RichText::new("No initialized Gotek USB devices detected.").weak(),
-                    );
-                } else {
-                    let selected = self
-                        .gotek_devices
-                        .iter()
-                        .find(|candidate| {
-                            gotek_device_paths_match(
-                                &candidate.path,
-                                Path::new(self.gotek_device_path.trim()),
-                            )
-                        })
-                        .map(|candidate| candidate.label.clone())
-                        .unwrap_or_else(|| "Select device…".to_owned());
-                    egui::ComboBox::from_id_salt("gotek_device")
-                        .width(ui.available_width())
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
-                            for candidate in self.gotek_devices.clone() {
-                                if ui
-                                    .selectable_label(
-                                        gotek_device_paths_match(
-                                            &candidate.path,
-                                            Path::new(self.gotek_device_path.trim()),
-                                        ),
-                                        &candidate.label,
-                                    )
-                                    .clicked()
-                                {
-                                    self.gotek_device_path = candidate.path.display().to_string();
-                                    inspect_delay = Some(GOTEK_INSPECTION_DEBOUNCE);
-                                }
+                for row in 0..2u16 {
+                    let row_start = page_start + row * 4;
+                    if row_start >= page_end {
+                        break;
+                    }
+                    ui.columns(4, |cols| {
+                        for col in 0..4usize {
+                            let slot = row_start + col as u16;
+                            if slot >= page_end {
+                                continue;
                             }
-                        });
-                }
-
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.gotek_device_path)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("/dev/sdX, \\\\.\\PhysicalDriveN, or bank.img"),
-                );
-                if response.changed() {
-                    inspect_delay = Some(GOTEK_INSPECTION_DEBOUNCE);
-                } else if response.lost_focus() {
-                    inspect_delay = Some(Duration::ZERO);
-                }
-            });
-
-        ui.add_space(6.0);
-        let slot_limit = self.gotek_slot_limit();
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Slot");
-                    if ui
-                        .add_enabled(
-                            self.gotek_slot > 0,
-                            egui::Button::new(icon_text(icons::CARET_LEFT, COMPACT_ICON_SIZE)),
-                        )
-                        .on_hover_text("Previous slot")
-                        .clicked()
-                    {
-                        selected_slot = Some(self.gotek_slot - 1);
-                    }
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut self.gotek_slot)
-                                .range(0..=slot_limit.saturating_sub(1)),
-                        )
-                        .changed()
-                    {
-                        inspect_delay = Some(GOTEK_INSPECTION_DEBOUNCE);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.gotek_slot + 1 < slot_limit,
-                            egui::Button::new(icon_text(icons::CARET_RIGHT, COMPACT_ICON_SIZE)),
-                        )
-                        .on_hover_text("Next slot")
-                        .clicked()
-                    {
-                        selected_slot = Some(self.gotek_slot + 1);
-                    }
-                    if ui
-                        .small_button(icon_text(icons::ARROWS_CLOCKWISE, COMPACT_ICON_SIZE))
-                        .on_hover_text("Reload slot, ignoring cache")
-                        .clicked()
-                    {
-                        force_inspect = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(scan) = &self.gotek_empty_scan {
-                            if ui.small_button("Stop").clicked() {
-                                cancel_empty_scan = true;
-                            }
-                            ui.label(egui::RichText::new(format!("{}…", scan.checked)).weak());
-                        } else if ui
-                            .small_button(format!("Next Empty {}", icons::SKIP_FORWARD))
-                            .on_hover_text(
-                                "Find the next unformatted, non-Designer, or design-free slot.",
-                            )
-                            .clicked()
-                        {
-                            start_empty_scan = true;
-                        }
-                    });
-                });
-
-                // 8-slot minimap ribbon for the current 8-slot page
-                if let Some(device) = self.current_gotek_device() {
-                    ui.add_space(4.0);
-                    let page_start = (self.gotek_slot / 8) * 8;
-                    let page_end = (page_start + 8).min(slot_limit);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for slot in page_start..page_end {
                             let is_sel = slot == self.gotek_slot;
                             let cached = self.gotek_slot_cache.get(&(device.clone(), slot));
-                            let dot_color = match cached {
+                            let status_color = match cached {
                                 Some(ins) if ins.designer1_disk && !ins.design_names.is_empty() => {
-                                    Some(Color32::from_rgb(34, 197, 94))
+                                    Some(theme.success_fg)
                                 }
-                                Some(ins) if ins.valid_fat12_1440 => {
-                                    Some(Color32::from_rgb(234, 179, 8))
-                                }
+                                Some(ins) if ins.valid_fat12_1440 => Some(theme.warn_fg),
                                 Some(_) => Some(Color32::from_gray(120)),
                                 None => None,
                             };
-                            let text = format!("{slot:03}");
-                            let resp =
-                                ui.selectable_label(is_sel, text)
-                                    .on_hover_text(match cached {
-                                        Some(ins) if ins.designer1_disk => format!(
-                                            "Slot {slot:03}: {} design(s)",
-                                            ins.design_names.len()
-                                        ),
-                                        Some(ins) if ins.valid_fat12_1440 => {
-                                            format!("Slot {slot:03}: FAT12 (non-Designer 1)")
-                                        }
-                                        Some(_) => format!("Slot {slot:03}: Empty / unformatted"),
-                                        None => format!("Slot {slot:03}: Not cached yet"),
-                                    });
-                            if let Some(col) = dot_color {
-                                let dot_pos =
-                                    Pos2::new(resp.rect.right() - 4.0, resp.rect.top() + 4.0);
-                                ui.painter().circle_filled(dot_pos, 2.5, col);
+                            let fill = if is_sel {
+                                theme.elevated_segment_fill
+                            } else {
+                                theme.recessed_fill
+                            };
+                            let stroke = if is_sel {
+                                Stroke::new(1.5, theme.accent_fill)
+                            } else {
+                                Stroke::new(1.0, theme.card_stroke)
+                            };
+                            let card_resp = cols[col]
+                                .vertical_centered(|ui| {
+                                    egui::Frame::NONE
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(5.0)
+                                        .inner_margin(Margin::symmetric(4, 4))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.vertical_centered(|ui| {
+                                                let mut txt =
+                                                    egui::RichText::new(format!("{slot:03}"))
+                                                        .monospace();
+                                                if is_sel {
+                                                    txt = txt.strong().color(theme.accent_text);
+                                                }
+                                                ui.label(txt);
+                                            });
+                                        })
+                                        .response
+                                })
+                                .inner
+                                .interact(Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(match cached {
+                                    Some(ins) if ins.designer1_disk => format!(
+                                        "Slot {slot:03}: {} design(s)",
+                                        ins.design_names.len()
+                                    ),
+                                    Some(ins) if ins.valid_fat12_1440 => {
+                                        format!("Slot {slot:03}: FAT12 (non-Designer 1)")
+                                    }
+                                    Some(_) => format!("Slot {slot:03}: Empty / unformatted"),
+                                    None => format!("Slot {slot:03}: Not cached yet"),
+                                });
+                            if let Some(col_bar) = status_color {
+                                let bar = Rect::from_min_max(
+                                    Pos2::new(
+                                        card_resp.rect.left() + 4.0,
+                                        card_resp.rect.bottom() - 3.5,
+                                    ),
+                                    Pos2::new(
+                                        card_resp.rect.right() - 4.0,
+                                        card_resp.rect.bottom() - 1.0,
+                                    ),
+                                );
+                                cols[col].painter().rect_filled(bar, 1.5, col_bar);
                             }
-                            if resp.clicked() {
+                            if card_resp.clicked() {
                                 selected_slot = Some(slot);
                             }
                         }
                     });
+                    if row == 0 {
+                        ui.add_space(4.0);
+                    }
                 }
-            });
+            }
+        });
 
         if let Some(slot) = selected_slot {
             self.gotek_pending_confirm = None;
@@ -1978,46 +2740,43 @@ impl Designer1App {
 
         if self.disk_root.is_some() {
             ui.add_space(6.0);
-            egui::Frame::group(ui.style())
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.strong("Upload Scope");
-                    ui.add_space(4.0);
-                    ui.columns(5, |cols| {
-                        for (idx, mode) in GotekExportMode::ALL.into_iter().enumerate() {
-                            if cols[idx]
-                                .selectable_label(
-                                    self.gotek_export_mode == mode,
-                                    mode.short_label(),
-                                )
-                                .clicked()
-                            {
-                                self.gotek_export_mode = mode;
-                                self.gotek_pending_confirm = None;
-                            }
-                        }
-                    });
-                    ui.add_space(2.0);
-                    if let Some(menu_index) = self.gotek_export_mode.menu_index() {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Updates only MENU_{menu_index:02}; preserves other menus & MENU_SEL.PHV."
-                            ))
-                            .weak(),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new(
-                                "Builds a fresh single-menu disk and replaces the whole slot.",
-                            )
-                            .weak(),
-                        );
-                    }
-                });
+            card_frame(theme).show(ui, |ui| {
+                ui.strong("Upload Scope");
+                ui.add_space(4.0);
+                let scopes = GotekExportMode::ALL
+                    .into_iter()
+                    .map(|mode| (mode, mode.short_label()))
+                    .collect::<Vec<_>>();
+                if segmented_control(
+                    ui,
+                    theme,
+                    "gotek_upload_scope",
+                    &mut self.gotek_export_mode,
+                    &scopes,
+                ) {
+                    self.gotek_pending_confirm = None;
+                }
+                ui.add_space(4.0);
+                if let Some(menu_index) = self.gotek_export_mode.menu_index() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Updates only MENU_{menu_index:02}; preserves other menus & MENU_SEL.PHV."
+                        ))
+                        .weak(),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(
+                            "Builds a fresh single-menu disk and replaces the whole slot.",
+                        )
+                        .weak(),
+                    );
+                }
+            });
         }
 
         ui.add_space(6.0);
-        self.show_gotek_slot_info(ui);
+        self.show_gotek_slot_info(ui, theme);
 
         if self.disk_root.is_some() {
             ui.add_space(6.0);
@@ -2103,31 +2862,35 @@ impl Designer1App {
         }
     }
 
-    fn show_central_canvas(&mut self, ui: &mut egui::Ui) {
+    fn show_central_canvas(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
         if let (Some(design), Some(canvas_design)) = (&self.design, &self.canvas_design) {
             let stats = design.stats();
             let estimated_seconds = design.stitch_metrics().total_seconds;
             let slot_tag = self.active_slot_badge();
             let show_scrubber = true;
             let canvas_state = CanvasViewParams {
+                theme,
                 slot_tag: &slot_tag,
                 stats: &stats,
                 estimated_seconds,
                 backdrop: self.canvas_backdrop,
                 hoop_preset: self.hoop_preset,
-                preview_4bpp_colors: self.preview_4bpp_colors,
+                color_mode: self.canvas_color_mode,
+                playback_speed: self.playback_speed,
                 solo_thread: self.solo_thread,
                 thread_indices: &self.canvas_thread_indices,
                 show_scrubber,
             };
             let mut action = CanvasAction::default();
+            let prev_backdrop = self.canvas_backdrop;
+            let prev_visible = self.visible_stitches;
             draw_design_path(
                 ui,
                 canvas_design,
                 &canvas_state,
                 &mut self.show_cm_grid,
                 &mut self.show_jumps,
-                &mut self.preview_4bpp_colors,
+                &mut self.canvas_color_mode,
                 &mut self.canvas_backdrop,
                 &mut self.hoop_preset,
                 &self.stitch_steps,
@@ -2137,23 +2900,41 @@ impl Designer1App {
                 &mut self.path_pan,
                 &mut action,
             );
+            self.canvas_hover_mm = action.hover_mm;
+            if self.canvas_backdrop != prev_backdrop {
+                self.save_settings();
+            }
+            if let Some(speed) = action.set_speed {
+                self.playback_speed = speed;
+                self.save_settings();
+            }
+            if let Some(dir) = action.jump_stop {
+                self.jump_to_adjacent_stop(dir);
+            } else if self.visible_stitches != prev_visible {
+                self.set_visible_stitches_manual(self.visible_stitches);
+            }
             if action.toggle_play {
                 self.toggle_stitch_playback();
             }
             return;
         }
+        self.canvas_hover_mm = None;
 
-        // Empty-state dropzone
+        // Empty-state dropzone + recent workspaces
         let available = ui.available_rect_before_wrap();
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(available),
             |ui| {
                 ui.centered_and_justified(|ui| {
-                    egui::Frame::group(ui.style())
-                        .inner_margin(egui::Margin::same(24))
+                    card_frame(theme)
+                        .inner_margin(Margin::same(24))
                         .show(ui, |ui| {
-                            ui.set_max_width(420.0);
+                            ui.set_max_width(480.0);
                             ui.vertical_centered(|ui| {
+                                ui.label(
+                                    icon_text(icons::SPARKLE, 26.0).color(theme.accent_text),
+                                );
+                                ui.add_space(6.0);
                                 ui.heading("Drop .json, .shv, or a disk folder here");
                                 ui.add_space(6.0);
                                 ui.label(
@@ -2163,7 +2944,7 @@ impl Designer1App {
                                     .weak(),
                                 );
                                 ui.add_space(12.0);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     if ui.button("Open Disk Folder…").clicked() {
                                         self.pick_and_load_folder();
                                     }
@@ -2177,6 +2958,25 @@ impl Designer1App {
                                         self.inspector_tab = InspectorTab::Gotek;
                                     }
                                 });
+                                if !self.recent_paths.is_empty() {
+                                    ui.add_space(14.0);
+                                    ui.separator();
+                                    ui.add_space(6.0);
+                                    ui.label(egui::RichText::new("Recent Workspaces").strong());
+                                    ui.add_space(4.0);
+                                    let recents =
+                                        self.recent_paths.iter().take(5).cloned().collect::<Vec<_>>();
+                                    for path in recents {
+                                        let label = recent_path_label(&path);
+                                        if ui
+                                            .button(format!("{} {label}", icons::FOLDER_OPEN))
+                                            .on_hover_text(path.display().to_string())
+                                            .clicked()
+                                        {
+                                            self.open_path(path);
+                                        }
+                                    }
+                                }
                             });
                         });
                 });
@@ -2185,6 +2985,9 @@ impl Designer1App {
     }
 
     fn active_slot_badge(&self) -> String {
+        if let Some((slot, _)) = &self.gotek_preview_source {
+            return format!("SLOT {slot:03}");
+        }
         if let Some(idx) = self.selected_disk_index
             && let Some(item) = self.disk_designs.get(idx)
         {
@@ -2237,7 +3040,11 @@ impl Designer1App {
 
     fn load_json_file(&mut self, path: PathBuf) {
         self.remember_open_dir(path.parent().unwrap_or(&path));
-        self.input_path = Some(path);
+        self.stashed_folder = None;
+        self.gotek_preview_source = None;
+        self.folder_snapshot.clear();
+        self.folder_changed_on_disk = false;
+        self.input_path = Some(path.clone());
         self.loaded_shv_path = None;
         self.disk_root = None;
         self.disk_designs.clear();
@@ -2251,6 +3058,9 @@ impl Designer1App {
         self.path_zoom = 1.0;
         self.path_pan = Vec2::ZERO;
         self.rebuild_current();
+        if self.design.is_some() {
+            self.record_recent_path(&path);
+        }
         self.auto_select_hoop_for_current_design();
     }
 
@@ -2268,6 +3078,10 @@ impl Designer1App {
             Ok(report) => {
                 let (design, steps) = decode_stitch_path(&bytes, &report);
                 self.remember_open_dir(path.parent().unwrap_or(&path));
+                self.stashed_folder = None;
+                self.gotek_preview_source = None;
+                self.folder_snapshot.clear();
+                self.folder_changed_on_disk = false;
                 let preview = bytes
                     [report.preview_offset..report.preview_offset + report.preview_length]
                     .to_vec();
@@ -2294,6 +3108,7 @@ impl Designer1App {
                 self.path_zoom = 1.0;
                 self.path_pan = Vec2::ZERO;
                 self.auto_select_hoop_for_current_design();
+                self.record_recent_path(&path);
                 self.status = format!("Loaded SHV {}", path.display());
             }
             Err(err) => {
@@ -2303,7 +3118,161 @@ impl Designer1App {
         }
     }
 
+    fn preview_gotek_slot_design(&mut self, device: &Path, slot: u16, entry: &SlotDesignFile) {
+        self.error = None;
+        let bytes = match read_slot_file(device, slot, &entry.path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.error = Some(format!(
+                    "Failed to read {} from slot {slot:03}: {err:#}",
+                    entry.path
+                ));
+                return;
+            }
+        };
+        let report = match parse_generated_shv(&bytes) {
+            Ok(report) => report,
+            Err(err) => {
+                self.error = Some(format!(
+                    "Failed to parse {} from slot {slot:03}: {err:#}",
+                    entry.path
+                ));
+                return;
+            }
+        };
+        if self.stashed_folder.is_none()
+            && let Some(disk_root) = self.disk_root.clone()
+        {
+            self.stashed_folder = Some(StashedFolderWorkspace {
+                disk_root,
+                disk_designs: self.disk_designs.clone(),
+                selected_disk_index: self.selected_disk_index,
+                lcd_view: self.lcd_view,
+                folder_snapshot: self.folder_snapshot.clone(),
+                folder_changed_on_disk: self.folder_changed_on_disk,
+            });
+        }
+
+        let (design, steps) = decode_stitch_path(&bytes, &report);
+        let preview =
+            bytes[report.preview_offset..report.preview_offset + report.preview_length].to_vec();
+        self.input_path = None;
+        self.loaded_shv_path = None;
+        self.disk_root = None;
+        self.disk_designs.clear();
+        self.selected_disk_index = None;
+        self.folder_snapshot.clear();
+        self.folder_changed_on_disk = false;
+        self.gotek_preview_source = Some((slot, entry.path.clone()));
+        self.name_override = design.name.clone();
+        self.stitch_steps = steps;
+        self.canvas_design = Some(design.clone());
+        self.canvas_thread_indices = (0..design.threads.len()).collect();
+        self.visible_stitches = self.stitch_steps.len();
+        self.design = Some(design);
+        self.shv_bytes = Some(bytes);
+        self.report = Some(report);
+        self.preview_bytes = Some(preview);
+        self.shv_texture_dirty = true;
+        self.solo_thread = None;
+        self.stitch_scrub_pct = 100.0;
+        self.stitch_playing = false;
+        self.lcd_view = LcdView::ShvThumb;
+        self.path_zoom = 1.0;
+        self.path_pan = Vec2::ZERO;
+        self.auto_select_hoop_for_current_design();
+        self.status = format!(
+            "Previewing {} from Gotek slot {slot:03} ({})",
+            entry.file_name, entry.design_name
+        );
+    }
+
+    fn restore_stashed_folder(&mut self) {
+        let Some(stashed) = self.stashed_folder.take() else {
+            return;
+        };
+        self.gotek_preview_source = None;
+        self.input_path = None;
+        self.loaded_shv_path = None;
+        self.disk_root = Some(stashed.disk_root);
+        self.disk_designs = stashed.disk_designs;
+        self.selected_disk_index = None;
+        self.lcd_view = stashed.lcd_view;
+        self.folder_snapshot = stashed.folder_snapshot;
+        self.folder_changed_on_disk = stashed.folder_changed_on_disk;
+        self.mhv_texture_dirty = true;
+        self.shv_texture_dirty = true;
+        self.path_zoom = 1.0;
+        self.path_pan = Vec2::ZERO;
+        if !self.disk_designs.is_empty() {
+            let target = stashed
+                .selected_disk_index
+                .unwrap_or(0)
+                .min(self.disk_designs.len().saturating_sub(1));
+            self.select_disk_design(target);
+        }
+        self.status = "Restored local disk folder workspace.".to_owned();
+    }
+
+    fn save_gotek_slot_image(&mut self, device: &Path, slot: u16) {
+        let default_name = format!("slot_{slot:03}.img");
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_directory(&self.last_open_dir)
+            .add_filter("Floppy Image", &["img"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("img");
+        }
+        match read_slot(device, slot, &path) {
+            Ok(report) => {
+                if let Some(parent) = path.parent() {
+                    self.remember_open_dir(parent);
+                }
+                self.status = format!(
+                    "Saved Gotek slot {slot:03} ({} bytes) to {}",
+                    report.bytes,
+                    path.display()
+                );
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("Failed to save slot {slot:03}: {err:#}"));
+            }
+        }
+    }
+
+    fn extract_gotek_slot_to_folder(&mut self, device: &Path, slot: u16) {
+        let Some(output_dir) = rfd::FileDialog::new()
+            .set_directory(&self.last_open_dir)
+            .pick_folder()
+        else {
+            return;
+        };
+        match extract_slot_files(device, slot, &output_dir) {
+            Ok(report) => {
+                self.remember_open_dir(&output_dir);
+                self.status = format!(
+                    "Extracted {} file(s) from slot {slot:03} into {}",
+                    report.extracted_files.len(),
+                    output_dir.display()
+                );
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("Failed to extract slot {slot:03}: {err:#}"));
+            }
+        }
+    }
+
     fn close_workspace(&mut self) {
+        self.stashed_folder = None;
+        self.gotek_preview_source = None;
+        self.folder_snapshot.clear();
+        self.folder_changed_on_disk = false;
         self.input_path = None;
         self.loaded_shv_path = None;
         self.disk_root = None;
@@ -2365,11 +3334,7 @@ impl Designer1App {
     fn rebuild_current(&mut self) {
         self.error = None;
         if let Some(root) = self.disk_root.clone() {
-            let previous_order: Vec<(PathBuf, String)> = self
-                .disk_designs
-                .iter()
-                .map(|item| (item.source.clone(), item.label.clone()))
-                .collect();
+            let previous_items = self.disk_designs.clone();
             let previous_selected_source = self
                 .selected_disk_index
                 .and_then(|idx| self.disk_designs.get(idx))
@@ -2377,7 +3342,10 @@ impl Designer1App {
 
             match load_disk_designs(&root, &self.disk_options()) {
                 Ok(reloaded) => {
-                    self.disk_designs = merge_reloaded_disk_designs(reloaded, &previous_order);
+                    self.disk_designs = merge_reloaded_disk_designs(reloaded, &previous_items);
+                    self.folder_snapshot = snapshot_folder_json_files(&root);
+                    self.folder_changed_on_disk = false;
+                    self.last_folder_poll = Instant::now();
                     self.mhv_texture_dirty = true;
                     self.shv_texture_dirty = true;
                     let target_idx = previous_selected_source
@@ -2429,6 +3397,83 @@ impl Designer1App {
                     self.error = Some(err.to_string());
                     self.status = "Rebuild failed.".to_owned();
                 }
+            }
+        }
+    }
+
+    fn remap_thread_shv_color(&mut self, thread_idx: usize, shv_index: Option<u8>) {
+        let Some(mut design) = self.design.clone() else {
+            return;
+        };
+        let Some(thread) = design.threads.get_mut(thread_idx) else {
+            return;
+        };
+        let action_desc = match shv_index {
+            Some(idx) => {
+                let Some(updated) = thread.with_shv_override(idx) else {
+                    return;
+                };
+                *thread = updated;
+                let color = thread.shv_color();
+                format!("SHV #{} ({})", color.index, color.name)
+            }
+            None => {
+                thread.reset_shv_override();
+                let color = thread.shv_color();
+                format!("auto SHV #{} ({})", color.index, color.name)
+            }
+        };
+        if let Some(disk_idx) = self.selected_disk_index
+            && let Some(item) = self.disk_designs.get_mut(disk_idx)
+            && let Some(slot_thread) = item.design.threads.get_mut(thread_idx)
+        {
+            *slot_thread = thread.clone();
+            self.mhv_texture_dirty = true;
+        }
+        let saved_visible = self.visible_stitches;
+        let was_end = saved_visible >= self.stitch_steps.len();
+        match self.rebuild_from_design(design) {
+            Ok(()) => {
+                self.shv_texture_dirty = true;
+                if !was_end {
+                    self.set_visible_stitches_manual(saved_visible.min(self.stitch_steps.len()));
+                }
+                self.status = format!("Stop #{} mapped to {action_desc}.", thread_idx + 1);
+            }
+            Err(err) => {
+                self.error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn reset_all_thread_overrides(&mut self) {
+        let Some(mut design) = self.design.clone() else {
+            return;
+        };
+        for thread in &mut design.threads {
+            thread.reset_shv_override();
+        }
+        if let Some(disk_idx) = self.selected_disk_index
+            && let Some(item) = self.disk_designs.get_mut(disk_idx)
+        {
+            for (slot_thread, updated) in item.design.threads.iter_mut().zip(design.threads.iter())
+            {
+                *slot_thread = updated.clone();
+            }
+            self.mhv_texture_dirty = true;
+        }
+        let saved_visible = self.visible_stitches;
+        let was_end = saved_visible >= self.stitch_steps.len();
+        match self.rebuild_from_design(design) {
+            Ok(()) => {
+                self.shv_texture_dirty = true;
+                if !was_end {
+                    self.set_visible_stitches_manual(saved_visible.min(self.stitch_steps.len()));
+                }
+                self.status = "Reset all thread stops to automatic SHV palette colors.".to_owned();
+            }
+            Err(err) => {
+                self.error = Some(err.to_string());
             }
         }
     }
@@ -2503,9 +3548,14 @@ impl Designer1App {
         match load_disk_designs(&path, &self.disk_options()) {
             Ok(designs) => {
                 self.remember_open_dir(&path);
+                self.stashed_folder = None;
+                self.gotek_preview_source = None;
+                self.folder_snapshot = snapshot_folder_json_files(&path);
+                self.folder_changed_on_disk = false;
+                self.last_folder_poll = Instant::now();
                 self.input_path = None;
                 self.loaded_shv_path = None;
-                self.disk_root = Some(path);
+                self.disk_root = Some(path.clone());
                 self.disk_designs = designs;
                 self.selected_disk_index = None;
                 self.gotek_pending_confirm = None;
@@ -2517,6 +3567,7 @@ impl Designer1App {
                     self.select_disk_design(0);
                     self.auto_select_hoop_for_current_design();
                 }
+                self.record_recent_path(&path);
                 self.status = format!("Loaded {} disk design(s).", self.disk_designs.len());
             }
             Err(err) => {
@@ -2568,7 +3619,24 @@ impl Designer1App {
     }
 
     fn rebuild_from_path(&mut self, path: &Path) -> anyhow::Result<()> {
+        let prev_overrides: Vec<Option<u8>> = self
+            .design
+            .as_ref()
+            .map(|d| {
+                d.threads
+                    .iter()
+                    .map(|t| t.has_shv_override().then(|| t.shv_color().index))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut design = load_inkstitch_json_file(path, &self.load_options())?;
+        for (thread, maybe_override) in design.threads.iter_mut().zip(prev_overrides.into_iter()) {
+            if let Some(shv_idx) = maybe_override
+                && let Some(updated) = thread.with_shv_override(shv_idx)
+            {
+                *thread = updated;
+            }
+        }
         if self.name_override.trim().is_empty() {
             self.name_override = design.name.clone();
         } else {
@@ -2658,13 +3726,7 @@ impl Designer1App {
             self.error = Some("Load a design before exporting SVG.".to_owned());
             return;
         };
-        let base_name = if !self.name_override.trim().is_empty() {
-            self.name_override.trim()
-        } else if !design.name.trim().is_empty() {
-            design.name.trim()
-        } else {
-            "design"
-        };
+        let base_name = self.effective_export_base_name(design);
         let default_name = format!("{base_name}.svg");
         if let Some(mut path) = rfd::FileDialog::new()
             .set_directory(&self.last_open_dir)
@@ -2675,7 +3737,18 @@ impl Designer1App {
             if path.extension().is_none() {
                 path.set_extension("svg");
             }
-            let svg = design_path_svg(design, 1000.0, 1000.0);
+            let svg = render_design_svg(
+                design,
+                &SvgPreviewOptions {
+                    width: 1000.0,
+                    height: 1000.0,
+                    show_jumps: self.show_jumps,
+                    hoop_mm: self
+                        .hoop_preset
+                        .dimensions_mm()
+                        .map(|(w, h)| (w as f64, h as f64)),
+                },
+            );
             match fs::write(&path, svg) {
                 Ok(()) => {
                     if let Some(parent) = path.parent() {
@@ -2688,6 +3761,48 @@ impl Designer1App {
                     self.error = Some(format!("Failed to write {}: {err}", path.display()));
                 }
             }
+        }
+    }
+
+    fn export_sew_sheet(&mut self) {
+        let Some(design) = &self.design else {
+            self.error = Some("Load a design before exporting a sew-out sheet.".to_owned());
+            return;
+        };
+        let base_name = self.effective_export_base_name(design);
+        let default_name = format!("{base_name}-sew-sheet.svg");
+        if let Some(mut path) = rfd::FileDialog::new()
+            .set_directory(&self.last_open_dir)
+            .add_filter("Scalable Vector Graphics", &["svg", "SVG"])
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            if path.extension().is_none() {
+                path.set_extension("svg");
+            }
+            let svg = render_sew_out_sheet_svg(design, self.report.as_ref());
+            match fs::write(&path, svg) {
+                Ok(()) => {
+                    if let Some(parent) = path.parent() {
+                        self.remember_open_dir(parent);
+                    }
+                    self.status = format!("Exported sew-out sheet {}", path.display());
+                    self.error = None;
+                }
+                Err(err) => {
+                    self.error = Some(format!("Failed to write {}: {err}", path.display()));
+                }
+            }
+        }
+    }
+
+    fn effective_export_base_name(&self, design: &Design) -> String {
+        if !self.name_override.trim().is_empty() {
+            self.name_override.trim().to_owned()
+        } else if !design.name.trim().is_empty() {
+            design.name.trim().to_owned()
+        } else {
+            "design".to_owned()
         }
     }
 
@@ -3220,201 +4335,345 @@ impl Designer1App {
         }
     }
 
-    fn show_gotek_slot_info(&self, ui: &mut egui::Ui) {
+    fn show_gotek_slot_info(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
         let expected = self
             .disk_designs
             .iter()
             .map(|design| design.label.clone())
             .collect::<Vec<_>>();
         let target_menu = self.gotek_export_mode.menu_index();
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                let scope = target_menu
-                    .map(|index| format!("Menu {index}"))
-                    .unwrap_or_else(|| "Whole slot".to_owned());
+        let selected_device = self.current_gotek_device();
+        let mut return_to_folder = false;
+        let mut preview_request: Option<(PathBuf, u16, SlotDesignFile)> = None;
+        let mut save_img_req: Option<(PathBuf, u16)> = None;
+        let mut extract_req: Option<(PathBuf, u16)> = None;
+
+        card_frame(theme).show(ui, |ui| {
+            let scope = target_menu
+                .map(|index| format!("Menu {index}"))
+                .unwrap_or_else(|| "Whole slot".to_owned());
+            ui.horizontal(|ui| {
                 ui.strong(format!("Slot {:03} — {scope}", self.gotek_slot));
-
-                if let Some(scan) = &self.gotek_empty_scan {
-                    let target = self
-                        .gotek_inspection_target
-                        .as_ref()
-                        .map(|(_, slot)| *slot)
-                        .unwrap_or(scan.next_slot);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Scanning slot {target} for availability ({} checked)…",
-                            scan.checked
-                        ))
-                        .weak(),
-                    );
-                }
-                if let Some(err) = &self.gotek_slot_inspection_error {
-                    ui.colored_label(ui.visuals().warn_fg_color, format!("Could not inspect: {err}"));
-                    return;
-                }
-                let Some(inspection) = &self.gotek_slot_inspection else {
-                    if self.gotek_inspection_loading {
-                        ui.label(egui::RichText::new("Loading slot information…").weak());
-                    } else if self.gotek_inspection_due.is_some() {
-                        ui.label(
-                            egui::RichText::new("Waiting for slot selection to settle…").weak(),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new("Select or inspect a device and slot.").weak(),
-                        );
-                    }
-                    return;
-                };
-
-                if !inspection.valid_fat12_1440 {
-                    ui.label(
-                        egui::RichText::new(
-                            "No valid 1.44 MB FAT12 disk detected; Whole-slot mode can initialize it.",
-                        )
-                        .weak(),
-                    );
-                    return;
-                } else if !inspection.designer1_disk {
-                    ui.label(
-                        egui::RichText::new(
-                            "Valid 1.44 MB FAT12 disk (not a complete Designer 1 menu layout).",
-                        )
-                        .weak(),
-                    );
-                } else {
-                    let label = inspection.label.as_deref().unwrap_or("unlabeled");
-                    ui.label(format!("Designer 1 disk: {label}"));
-                }
-
-                // Read-only slot breakdown when no local folder is open
-                if self.disk_root.is_none() {
-                    if inspection.designer1_disk {
-                        for menu in &inspection.menus {
-                            if !menu.design_names.is_empty() {
-                                let label = menu.label.as_deref().unwrap_or("");
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Menu {} ({label}): {}",
-                                        menu.index,
-                                        menu.design_names.join(", ")
-                                    ))
-                                    .monospace(),
-                                );
-                            }
+                if self.stashed_folder.is_some() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(format!("{} Return to Folder", icons::ARROW_LEFT))
+                            .on_hover_text("Restore the previously open local disk folder")
+                            .clicked()
+                        {
+                            return_to_folder = true;
                         }
-                        if inspection.design_names.is_empty() {
-                            ui.label(egui::RichText::new("No designs found on this slot.").weak());
-                        }
-                    } else if !inspection.files.is_empty() {
-                        ui.label(
-                            egui::RichText::new(format!("{} file(s) on slot", inspection.files.len()))
-                                .weak(),
-                        );
-                    }
-                    return;
+                    });
                 }
+            });
 
-                let existing_names = if let Some(menu_index) = target_menu {
-                    let menu = inspection.menu(menu_index);
-                    if let Some(label) = menu.and_then(|menu| menu.label.as_deref()) {
-                        ui.label(format!("Menu {menu_index} label: {label}"));
-                    }
-                    let names = menu
-                        .map(|menu| menu.design_names.as_slice())
-                        .unwrap_or(&[]);
-                    ui.label(format!(
-                        "{} current design(s) in Menu {menu_index}",
-                        names.len()
-                    ));
-                    if !inspection.designer1_disk {
-                        ui.colored_label(
-                            ui.visuals().warn_fg_color,
-                            "Targeted menu upload requires an existing complete Designer 1 disk.",
-                        );
-                    }
-                    names
+            if let Some(scan) = &self.gotek_empty_scan {
+                let target = self
+                    .gotek_inspection_target
+                    .as_ref()
+                    .map(|(_, slot)| *slot)
+                    .unwrap_or(scan.next_slot);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Scanning slot {target} for availability ({} checked)…",
+                        scan.checked
+                    ))
+                    .weak(),
+                );
+            }
+            if let Some(err) = &self.gotek_slot_inspection_error {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("Could not inspect: {err}"),
+                );
+                return;
+            }
+            let Some(inspection) = &self.gotek_slot_inspection else {
+                if self.gotek_inspection_loading {
+                    ui.label(egui::RichText::new("Loading slot information…").weak());
+                } else if self.gotek_inspection_due.is_some() {
+                    ui.label(egui::RichText::new("Waiting for slot selection to settle…").weak());
                 } else {
-                    ui.label(format!(
-                        "{} current design(s) on slot",
-                        inspection.design_names.len()
-                    ));
-                    inspection.design_names.as_slice()
-                };
+                    ui.label(egui::RichText::new("Select or inspect a device and slot.").weak());
+                }
+                return;
+            };
 
-                let comparison = compare_design_names(existing_names, &expected);
+            if !inspection.valid_fat12_1440 {
+                ui.label(
+                    egui::RichText::new(
+                        "No valid 1.44 MB FAT12 disk detected; Whole-slot mode can initialize it.",
+                    )
+                    .weak(),
+                );
+                return;
+            } else if !inspection.designer1_disk {
+                ui.label(
+                    egui::RichText::new(
+                        "Valid 1.44 MB FAT12 disk (not a complete Designer 1 menu layout).",
+                    )
+                    .weak(),
+                );
+            } else {
+                let label = inspection.label.as_deref().unwrap_or("unlabeled");
+                ui.label(format!("Designer 1 disk: {label}"));
+                if let Some(title) = inspection
+                    .disk_title
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    ui.label(
+                        egui::RichText::new(format!("Title: {title}"))
+                            .small()
+                            .weak(),
+                    );
+                }
+            }
+
+            if let Some(device) = selected_device.as_ref() {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} {} replaced",
-                            icons::ARROWS_CLOCKWISE,
-                            comparison.replaced.len()
-                        ))
-                        .monospace(),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} {} added",
-                            icons::PLUS,
-                            comparison.added.len()
-                        ))
-                        .monospace()
-                        .color(Color32::from_rgb(34, 197, 94)),
-                    );
-                    let rem_color = if comparison.removed.is_empty() {
-                        ui.visuals().weak_text_color()
-                    } else {
-                        ui.visuals().warn_fg_color
-                    };
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} {} removed",
-                            icons::MINUS,
-                            comparison.removed.len()
-                        ))
-                        .monospace()
-                        .color(rem_color),
-                    );
+                    if ui
+                        .button(format!("{} Save Slot .img…", icons::FLOPPY_DISK))
+                        .on_hover_text("Export this 1.44 MB floppy slot to a standalone .img file")
+                        .clicked()
+                    {
+                        save_img_req = Some((device.clone(), self.gotek_slot));
+                    }
+                    if ui
+                        .button(format!("{} Extract to Folder…", icons::DOWNLOAD_SIMPLE))
+                        .on_hover_text("Extract all files from this Gotek slot into a directory")
+                        .clicked()
+                    {
+                        extract_req = Some((device.clone(), self.gotek_slot));
+                    }
                 });
+            }
 
-                show_slot_design_group(ui, "Will be replaced", &comparison.replaced, None);
-                show_slot_design_group(ui, "Will be added", &comparison.added, None);
-                let removed_heading = target_menu
-                    .map(|index| format!("Only in Menu {index} — will be removed"))
-                    .unwrap_or_else(|| "Only on current slot — will be removed".to_owned());
-                show_slot_design_group(
-                    ui,
-                    &removed_heading,
-                    &comparison.removed,
-                    Some(ui.visuals().warn_fg_color),
+            let mut show_slot_design_browser = |ui: &mut egui::Ui| {
+                for menu in &inspection.menus {
+                    if menu.designs.is_empty() && menu.design_names.is_empty() {
+                        continue;
+                    }
+                    let label = menu.label.as_deref().unwrap_or("");
+                    let heading = if label.is_empty() {
+                        format!("Menu {}", menu.index)
+                    } else {
+                        format!("Menu {} ({label})", menu.index)
+                    };
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(heading).strong().small());
+                    if !menu.designs.is_empty() {
+                        for (design_idx, entry) in menu.designs.iter().enumerate() {
+                            let is_active = self.gotek_preview_source.as_ref().is_some_and(
+                                |(src_slot, src_path)| {
+                                    *src_slot == inspection.slot && src_path == &entry.path
+                                },
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "M{}:{}",
+                                        menu.index,
+                                        design_idx + 1
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.accent_text),
+                                );
+                                let display = if entry.design_name.trim().is_empty() {
+                                    entry.file_name.as_str()
+                                } else {
+                                    entry.design_name.as_str()
+                                };
+                                ui.label(egui::RichText::new(display).small());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let preview_btn =
+                                            egui::Button::new(format!("{} Preview", icons::EYE))
+                                                .selected(is_active);
+                                        if ui
+                                            .add(preview_btn)
+                                            .on_hover_text(format!(
+                                                "Load {} ({} bytes) into the canvas",
+                                                entry.path, entry.size_bytes
+                                            ))
+                                            .clicked()
+                                        {
+                                            preview_request = Some((
+                                                inspection.device.clone(),
+                                                inspection.slot,
+                                                entry.clone(),
+                                            ));
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(menu.design_names.join(", "))
+                                .monospace()
+                                .small(),
+                        );
+                    }
+                }
+                if inspection.design_names.is_empty()
+                    && inspection.menus.iter().all(|m| m.designs.is_empty())
+                {
+                    ui.label(egui::RichText::new("No designs found on this slot.").weak());
+                }
+            };
+
+            // Read-only slot breakdown when no local folder is active
+            if self.disk_root.is_none() {
+                if inspection.designer1_disk {
+                    ui.add_space(4.0);
+                    show_slot_design_browser(ui);
+                } else if !inspection.files.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("{} file(s) on slot", inspection.files.len()))
+                            .weak(),
+                    );
+                }
+                return;
+            }
+
+            ui.add_space(4.0);
+            let existing_names = if let Some(menu_index) = target_menu {
+                let menu = inspection.menu(menu_index);
+                if let Some(label) = menu.and_then(|menu| menu.label.as_deref()) {
+                    ui.label(format!("Menu {menu_index} label: {label}"));
+                }
+                let names = menu.map(|menu| menu.design_names.as_slice()).unwrap_or(&[]);
+                ui.label(format!(
+                    "{} current design(s) in Menu {menu_index}",
+                    names.len()
+                ));
+                if !inspection.designer1_disk {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "Targeted menu upload requires an existing complete Designer 1 disk.",
+                    );
+                }
+                names
+            } else {
+                ui.label(format!(
+                    "{} current design(s) on slot",
+                    inspection.design_names.len()
+                ));
+                inspection.design_names.as_slice()
+            };
+
+            let comparison = compare_design_names(existing_names, &expected);
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {} replaced",
+                        icons::ARROWS_CLOCKWISE,
+                        comparison.replaced.len()
+                    ))
+                    .monospace(),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {} added",
+                        icons::PLUS,
+                        comparison.added.len()
+                    ))
+                    .monospace()
+                    .color(theme.success_fg),
+                );
+                let rem_color = if comparison.removed.is_empty() {
+                    ui.visuals().weak_text_color()
+                } else {
+                    ui.visuals().warn_fg_color
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {} removed",
+                        icons::MINUS,
+                        comparison.removed.len()
+                    ))
+                    .monospace()
+                    .color(rem_color),
                 );
             });
+
+            show_slot_design_group(ui, "Will be replaced", &comparison.replaced, None);
+            show_slot_design_group(ui, "Will be added", &comparison.added, None);
+            let removed_heading = target_menu
+                .map(|index| format!("Only in Menu {index} — will be removed"))
+                .unwrap_or_else(|| "Only on current slot — will be removed".to_owned());
+            show_slot_design_group(
+                ui,
+                &removed_heading,
+                &comparison.removed,
+                Some(ui.visuals().warn_fg_color),
+            );
+
+            if inspection.designer1_disk && !inspection.design_names.is_empty() {
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(format!(
+                    "Browse slot files ({} design(s))",
+                    inspection.design_names.len()
+                ))
+                .id_salt("gotek_browse_slot_files")
+                .show(ui, |ui| {
+                    show_slot_design_browser(ui);
+                });
+            }
+        });
+
+        if return_to_folder {
+            self.restore_stashed_folder();
+        }
+        if let Some((device, slot, entry)) = preview_request {
+            self.preview_gotek_slot_design(&device, slot, &entry);
+        }
+        if let Some((device, slot)) = save_img_req {
+            self.save_gotek_slot_image(&device, slot);
+        }
+        if let Some((device, slot)) = extract_req {
+            self.extract_gotek_slot_to_folder(&device, slot);
+        }
     }
 
     fn remember_open_dir(&mut self, path: &Path) {
         if path.is_dir() {
             self.last_open_dir = path.to_path_buf();
-            let _ = save_last_open_dir(path);
+            if self.persist_settings {
+                self.save_settings();
+            }
         }
     }
 }
 
 fn merge_reloaded_disk_designs(
     reloaded: Vec<DiskDesignInput>,
-    previous_order: &[(PathBuf, String)],
+    previous_items: &[DiskDesignInput],
 ) -> Vec<DiskDesignInput> {
     let mut by_source: HashMap<PathBuf, DiskDesignInput> = reloaded
         .into_iter()
         .map(|item| (item.source.clone(), item))
         .collect();
     let mut ordered = Vec::with_capacity(by_source.len());
-    for (source, prev_label) in previous_order {
-        if let Some(mut item) = by_source.remove(source) {
-            if !prev_label.trim().is_empty() {
-                item.label = prev_label.clone();
-                item.design.name = prev_label.clone();
+    for prev in previous_items {
+        if let Some(mut item) = by_source.remove(&prev.source) {
+            if !prev.label.trim().is_empty() {
+                item.label = prev.label.clone();
+                item.design.name = prev.label.clone();
+            }
+            for (idx, prev_thread) in prev.design.threads.iter().enumerate() {
+                if prev_thread.has_shv_override()
+                    && let Some(new_thread) = item.design.threads.get_mut(idx)
+                    && let Some(updated) =
+                        new_thread.with_shv_override(prev_thread.shv_color().index)
+                {
+                    *new_thread = updated;
+                }
             }
             ordered.push(item);
         }
@@ -3626,46 +4885,87 @@ fn show_slot_design_group(
     }
 }
 
-fn load_density() -> Density {
-    settings_path()
-        .and_then(|path| fs::read_to_string(path.with_file_name("density")).ok())
-        .and_then(|value| {
-            Density::ALL
-                .into_iter()
-                .find(|density| density.label() == value.trim())
-        })
-        .unwrap_or_default()
-}
-
-fn save_density(density: Density) -> std::io::Result<()> {
-    if let Some(path) = settings_path() {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+fn snapshot_folder_json_files(root: &Path) -> Vec<FolderFileSnapshot> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            continue;
         }
-        fs::write(path.with_file_name("density"), density.label())?;
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        out.push(FolderFileSnapshot {
+            path,
+            modified_ns,
+            len: meta.len(),
+        });
     }
-    Ok(())
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
 }
 
-fn stitch_scrubber(ui: &mut egui::Ui, steps: &[ShvStep], visible: &mut usize) {
+fn recent_path_label(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.display().to_string());
+    if path.is_dir() {
+        format!("{name}/")
+    } else {
+        name
+    }
+}
+
+fn stitch_scrubber(
+    ui: &mut egui::Ui,
+    theme: &StudioTheme,
+    design: &Design,
+    steps: &[ShvStep],
+    visible: &mut usize,
+) {
     let total = steps.len();
-    if total > 0 {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Machine stitch");
-            if ui
-                .add_enabled(*visible > 0, egui::Button::new("Start"))
-                .clicked()
-            {
-                *visible = 0;
-            }
-            if ui
-                .add_enabled(*visible > 0, egui::Button::new("Previous"))
-                .clicked()
-            {
-                *visible -= 1;
-            }
-            let last_record = steps[total - 1].record_number;
-            ui.add(
+    if total == 0 {
+        return;
+    }
+    let boundaries = color_stop_boundaries(steps);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui
+            .add_enabled(*visible > 0, egui::Button::new("Start"))
+            .on_hover_text("Jump to stitch 0 (Home / Start)")
+            .clicked()
+        {
+            *visible = 0;
+        }
+        if ui
+            .add_enabled(*visible > 0, egui::Button::new("-1"))
+            .on_hover_text("Step back one stitch (Left arrow)")
+            .clicked()
+        {
+            *visible -= 1;
+        }
+        let last_record = steps[total - 1].record_number;
+        let slider_resp = ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let resp = ui.add(
                 egui::Slider::new(visible, 0..=total)
                     .smart_aim(false)
                     .custom_formatter(|value, _| {
@@ -3679,28 +4979,73 @@ fn stitch_scrubber(ui: &mut egui::Ui, steps: &[ShvStep], visible: &mut usize) {
                         Some(steps.partition_point(|step| step.record_number <= record) as f64)
                     }),
             );
-            ui.label(format!("/ {last_record}"));
-            if ui
-                .add_enabled(*visible < total, egui::Button::new("Next"))
-                .clicked()
-            {
-                *visible += 1;
+            let bar_w = resp.rect.width().max(40.0);
+            let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 5.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(bar_rect, 2.5, theme.card_stroke);
+            for boundary in &boundaries {
+                let start_t = boundary.start_step as f32 / total as f32;
+                let end_t = (boundary.end_step + 1) as f32 / total as f32;
+                let x0 = egui::lerp(bar_rect.left()..=bar_rect.right(), start_t);
+                let x1 = egui::lerp(bar_rect.left()..=bar_rect.right(), end_t);
+                if x1 > x0 {
+                    let seg = Rect::from_min_max(
+                        Pos2::new(x0, bar_rect.top()),
+                        Pos2::new(x1, bar_rect.bottom()),
+                    );
+                    painter.rect_filled(seg, 0.0, thread_color(design, boundary.stop_index));
+                }
             }
-            if ui
-                .add_enabled(*visible < total, egui::Button::new("End"))
-                .clicked()
-            {
-                *visible = total;
+            if *visible > 0 {
+                let pos_x = egui::lerp(
+                    bar_rect.left()..=bar_rect.right(),
+                    (*visible as f32 / total as f32).clamp(0.0, 1.0),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(pos_x, bar_rect.top() - 1.0),
+                        Pos2::new(pos_x, bar_rect.bottom() + 1.0),
+                    ],
+                    Stroke::new(2.0, theme.accent_fill),
+                );
             }
+            resp
         });
-    }
+        let _ = slider_resp;
+        ui.label(
+            egui::RichText::new(format!("/ {last_record}"))
+                .monospace()
+                .small()
+                .weak(),
+        );
+        if ui
+            .add_enabled(*visible < total, egui::Button::new("+1"))
+            .on_hover_text("Step forward one stitch (Right arrow)")
+            .clicked()
+        {
+            *visible += 1;
+        }
+        if ui
+            .add_enabled(*visible < total, egui::Button::new("End"))
+            .on_hover_text("Jump to final stitch")
+            .clicked()
+        {
+            *visible = total;
+        }
+    });
 }
 
 fn initial_open_dir() -> PathBuf {
-    load_last_open_dir()
-        .filter(|path| path.is_dir())
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(not(test))]
+    {
+        if let Some(dir) = GuiSettings::load()
+            .last_open_dir
+            .filter(|path| path.is_dir())
+        {
+            return dir;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 #[cfg(target_os = "windows")]
@@ -3728,54 +5073,213 @@ fn settings_path() -> Option<PathBuf> {
     Some(cache_home.join(SETTINGS_DIR).join(SETTINGS_FILE))
 }
 
-fn load_last_open_dir() -> Option<PathBuf> {
-    load_last_open_dir_from(&settings_path()?)
+impl GuiSettings {
+    fn load() -> Self {
+        settings_path()
+            .map(|path| Self::load_from(&path))
+            .unwrap_or_default()
+    }
+
+    fn load_from(settings_path: &Path) -> Self {
+        let mut settings = Self::default();
+        let mut saw_density = false;
+        if fs::read_to_string(settings_path).ok().is_none() {
+            if let Ok(legacy) = fs::read_to_string(settings_path.with_file_name("density"))
+                && let Some(d) = Density::parse(&legacy)
+            {
+                settings.density = d;
+            }
+            return settings;
+        }
+        let Ok(contents) = fs::read_to_string(settings_path) else {
+            return settings;
+        };
+
+        let mut in_recent_array = false;
+        for raw_line in contents.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if in_recent_array {
+                if let Some(before_end) = line.strip_suffix(']') {
+                    push_parsed_toml_paths(before_end, &mut settings.recent_paths);
+                    in_recent_array = false;
+                } else {
+                    push_parsed_toml_paths(line, &mut settings.recent_paths);
+                }
+                continue;
+            }
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            let val = raw_val.trim();
+            match key {
+                "last_open_dir" => {
+                    if let Some(parsed) = parse_toml_string(val) {
+                        settings.last_open_dir = Some(PathBuf::from(parsed));
+                    }
+                }
+                "density" => {
+                    if let Some(parsed) = parse_toml_string(val)
+                        && let Some(d) = Density::parse(&parsed)
+                    {
+                        settings.density = d;
+                        saw_density = true;
+                    }
+                }
+                "dark_mode" => {
+                    if let Some(b) = parse_toml_bool(val) {
+                        settings.dark_mode = b;
+                    }
+                }
+                "canvas_backdrop" => {
+                    if let Some(parsed) = parse_toml_string(val)
+                        && let Some(backdrop) = CanvasBackdrop::parse(&parsed)
+                    {
+                        settings.canvas_backdrop = backdrop;
+                    }
+                }
+                "auto_reload_folder" => {
+                    if let Some(b) = parse_toml_bool(val) {
+                        settings.auto_reload_folder = b;
+                    }
+                }
+                "playback_speed" => {
+                    if let Some(parsed) = parse_toml_string(val)
+                        && let Some(speed) = PlaybackSpeed::parse(&parsed)
+                    {
+                        settings.playback_speed = speed;
+                    }
+                }
+                "recent_paths" => {
+                    if let Some(after_open) = val.strip_prefix('[') {
+                        if let Some(inner) = after_open.strip_suffix(']') {
+                            push_parsed_toml_paths(inner, &mut settings.recent_paths);
+                        } else {
+                            push_parsed_toml_paths(after_open, &mut settings.recent_paths);
+                            in_recent_array = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !saw_density
+            && let Ok(legacy) = fs::read_to_string(settings_path.with_file_name("density"))
+            && let Some(d) = Density::parse(&legacy)
+        {
+            settings.density = d;
+        }
+        settings.recent_paths.truncate(MAX_RECENT_PATHS);
+        settings
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        let Some(path) = settings_path() else {
+            return Ok(());
+        };
+        self.save_to(&path)
+    }
+
+    fn save_to(&self, settings_path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = settings_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = String::new();
+        if let Some(dir) = &self.last_open_dir {
+            out.push_str(&format!(
+                "last_open_dir = \"{}\"\n",
+                escape_toml_string(&dir.display().to_string())
+            ));
+        }
+        out.push_str(&format!("density = \"{}\"\n", self.density.label()));
+        out.push_str(&format!("dark_mode = {}\n", self.dark_mode));
+        out.push_str(&format!(
+            "canvas_backdrop = \"{}\"\n",
+            self.canvas_backdrop.toml_key()
+        ));
+        out.push_str(&format!(
+            "auto_reload_folder = {}\n",
+            self.auto_reload_folder
+        ));
+        out.push_str(&format!(
+            "playback_speed = \"{}\"\n",
+            self.playback_speed.label()
+        ));
+        out.push_str("recent_paths = [\n");
+        for recent in self.recent_paths.iter().take(MAX_RECENT_PATHS) {
+            out.push_str(&format!(
+                "  \"{}\",\n",
+                escape_toml_string(&recent.display().to_string())
+            ));
+        }
+        out.push_str("]\n");
+        fs::write(settings_path, out)
+    }
 }
 
+#[cfg(test)]
 fn load_last_open_dir_from(settings_path: &Path) -> Option<PathBuf> {
-    let contents = fs::read_to_string(settings_path).ok()?;
-    for line in contents.lines() {
-        let line = line.trim();
-        let Some(value) = line.strip_prefix("last_open_dir") else {
-            continue;
-        };
-        let Some(value) = value.trim_start().strip_prefix('=') else {
-            continue;
-        };
-        let value = parse_toml_string(value.trim())?;
-        return Some(PathBuf::from(value));
-    }
-    None
+    GuiSettings::load_from(settings_path).last_open_dir
 }
 
-fn save_last_open_dir(path: &Path) -> std::io::Result<()> {
-    let Some(settings_path) = settings_path() else {
-        return Ok(());
-    };
-    save_last_open_dir_to(&settings_path, path)
-}
-
+#[cfg(test)]
 fn save_last_open_dir_to(settings_path: &Path, path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = settings_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(
-        settings_path,
-        format!(
-            "last_open_dir = \"{}\"\n",
-            escape_toml_string(&path.display().to_string())
-        ),
-    )
+    let mut settings = GuiSettings::load_from(settings_path);
+    settings.last_open_dir = Some(path.to_path_buf());
+    settings.save_to(settings_path)
 }
 
-fn parse_toml_string(value: &str) -> Option<String> {
-    let mut chars = value.chars();
-    if chars.next()? != '"' {
+fn push_parsed_toml_paths(slice: &str, out: &mut Vec<PathBuf>) {
+    let trimmed = slice.trim().trim_end_matches(',').trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(parsed) = parse_toml_string(trimmed) {
+        let pb = PathBuf::from(parsed);
+        if !out.contains(&pb) {
+            out.push(pb);
+        }
+        return;
+    }
+    // Support comma-separated quoted entries on one line
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if !rest.starts_with('"') {
+            break;
+        }
+        let Some(parsed) = parse_toml_string_prefix(rest) else {
+            break;
+        };
+        let (value, consumed) = parsed;
+        let pb = PathBuf::from(value);
+        if !out.contains(&pb) {
+            out.push(pb);
+        }
+        rest = &rest[consumed..];
+    }
+}
+
+fn parse_toml_bool(value: &str) -> Option<bool> {
+    match value.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_toml_string_prefix(value: &str) -> Option<(String, usize)> {
+    let mut chars = value.char_indices();
+    if chars.next()?.1 != '"' {
         return None;
     }
     let mut out = String::new();
     let mut escaped = false;
-    for ch in chars {
+    for (idx, ch) in chars {
         if escaped {
             out.push(match ch {
                 '"' => '"',
@@ -3788,12 +5292,16 @@ fn parse_toml_string(value: &str) -> Option<String> {
         } else if ch == '\\' {
             escaped = true;
         } else if ch == '"' {
-            return Some(out);
+            return Some((out, idx + ch.len_utf8()));
         } else {
             out.push(ch);
         }
     }
     None
+}
+
+fn parse_toml_string(value: &str) -> Option<String> {
+    parse_toml_string_prefix(value.trim()).map(|(out, _)| out)
 }
 
 fn escape_toml_string(value: &str) -> String {
@@ -3812,12 +5320,14 @@ fn temp_gotek_image_path(slot: u16) -> PathBuf {
 }
 
 struct CanvasViewParams<'a> {
+    theme: &'a StudioTheme,
     slot_tag: &'a str,
     stats: &'a DesignStats,
     estimated_seconds: f64,
     backdrop: CanvasBackdrop,
     hoop_preset: HoopPreset,
-    preview_4bpp_colors: bool,
+    color_mode: CanvasColorMode,
+    playback_speed: PlaybackSpeed,
     solo_thread: Option<usize>,
     thread_indices: &'a [usize],
     show_scrubber: bool,
@@ -3826,6 +5336,9 @@ struct CanvasViewParams<'a> {
 #[derive(Default)]
 struct CanvasAction {
     toggle_play: bool,
+    hover_mm: Option<(f32, f32)>,
+    jump_stop: Option<isize>,
+    set_speed: Option<PlaybackSpeed>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3835,7 +5348,7 @@ fn draw_design_path(
     params: &CanvasViewParams<'_>,
     show_cm_grid: &mut bool,
     show_jumps: &mut bool,
-    preview_4bpp_colors: &mut bool,
+    color_mode: &mut CanvasColorMode,
     backdrop: &mut CanvasBackdrop,
     hoop_preset: &mut HoopPreset,
     stitch_steps: &[ShvStep],
@@ -3849,7 +5362,7 @@ fn draw_design_path(
     let (rect, response) = ui.allocate_exact_size(desired, Sense::drag());
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals().clone();
-    painter.rect_filled(rect, 6.0, params.backdrop.bg_color());
+    painter.rect_filled(rect, 8.0, params.backdrop.bg_color());
 
     let stats = params.stats;
     let (span_x, span_y) = if let Some((hw_mm, hh_mm)) = params.hoop_preset.dimensions_mm() {
@@ -3931,12 +5444,70 @@ fn draw_design_path(
         let br = map(half_w, -half_h);
         let hoop_rect = Rect::from_min_max(tl, br);
         let fits = params.hoop_preset.fits_design(stats);
+
+        // Subtle outer dimming veil so the active hoop region reads crisply
+        let veil = if params.backdrop == CanvasBackdrop::LinenLight {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 24)
+        } else {
+            Color32::from_rgba_unmultiplied(6, 9, 14, 68)
+        };
+        let visible_hoop = hoop_rect.intersect(rect);
+        if visible_hoop.is_positive() {
+            if visible_hoop.top() > rect.top() {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        rect.left_top(),
+                        Pos2::new(rect.right(), visible_hoop.top()),
+                    ),
+                    0.0,
+                    veil,
+                );
+            }
+            if visible_hoop.bottom() < rect.bottom() {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(rect.left(), visible_hoop.bottom()),
+                        rect.right_bottom(),
+                    ),
+                    0.0,
+                    veil,
+                );
+            }
+            if visible_hoop.left() > rect.left() {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(rect.left(), visible_hoop.top()),
+                        Pos2::new(visible_hoop.left(), visible_hoop.bottom()),
+                    ),
+                    0.0,
+                    veil,
+                );
+            }
+            if visible_hoop.right() < rect.right() {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(visible_hoop.right(), visible_hoop.top()),
+                        Pos2::new(rect.right(), visible_hoop.bottom()),
+                    ),
+                    0.0,
+                    veil,
+                );
+            }
+        }
+
         let hoop_color = if fits {
-            Color32::from_rgba_unmultiplied(16, 185, 129, 200)
+            Color32::from_rgba_unmultiplied(16, 185, 129, 210)
         } else {
             Color32::from_rgba_unmultiplied(239, 68, 68, 225)
         };
         draw_dashed_rect(&painter, hoop_rect, Stroke::new(1.75_f32, hoop_color));
+        painter.text(
+            hoop_rect.left_top() + Vec2::new(6.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            format!("{} mm", params.hoop_preset.short_label()),
+            egui::FontId::monospace(10.5),
+            hoop_color,
+        );
     }
 
     let visible_points = if *visible_stitches == stitch_steps.len() {
@@ -3949,18 +5520,24 @@ fn draw_design_path(
     let mut needle_pos: Option<Pos2> = None;
 
     let mut prev: Option<Pos2> = None;
+    let mut prev_logic: Option<(i32, i32)> = None;
     let mut thread_index = 0usize;
     let thread_dimmed = |thread_index| {
         params
             .solo_thread
             .is_some_and(|solo| params.thread_indices.get(thread_index) != Some(&solo))
     };
-    let mut current_color = effective_canvas_thread_color(
-        design,
-        thread_index,
-        params.preview_4bpp_colors,
-        thread_dimmed(thread_index),
-    );
+    let use_4bpp = params.color_mode == CanvasColorMode::Machine4Bpp;
+    let heatmap = params.color_mode == CanvasColorMode::LengthHeatmap;
+    let stitch_width = (scale * 0.45).clamp(1.15, 3.6);
+    let draw_needle_dots = scale >= 2.2;
+    let depth_alpha = if params.backdrop == CanvasBackdrop::LinenLight {
+        26
+    } else {
+        42
+    };
+    let mut current_color =
+        effective_canvas_thread_color(design, thread_index, use_4bpp, thread_dimmed(thread_index));
 
     for p in design.points.iter().take(visible_points) {
         match &p.command {
@@ -3977,29 +5554,64 @@ fn draw_design_path(
                     painter.circle_filled(pos, 1.5, jump_col);
                 }
                 prev = Some(pos);
+                prev_logic = Some((p.x, p.y));
             }
             StitchCommand::Stitch => {
                 let pos = map(p.x, p.y);
                 needle_pos = Some(pos);
-                if let Some(prev_pos) = prev {
-                    painter.line_segment([prev_pos, pos], Stroke::new(1.25_f32, current_color));
+                let dimmed = thread_dimmed(thread_index);
+                let seg_color = if heatmap {
+                    let len_mm = prev_logic.map_or(0.0, |(px, py)| {
+                        ((p.x - px) as f32).hypot((p.y - py) as f32) * 0.1
+                    });
+                    heatmap_color(len_mm, dimmed)
                 } else {
-                    painter.circle_filled(pos, 1.5, current_color);
+                    current_color
+                };
+                if let Some(prev_pos) = prev {
+                    if !dimmed && stitch_width >= 1.5 {
+                        painter.line_segment(
+                            [prev_pos + Vec2::new(0.0, 0.7), pos + Vec2::new(0.0, 0.7)],
+                            Stroke::new(
+                                stitch_width,
+                                Color32::from_rgba_unmultiplied(0, 0, 0, depth_alpha),
+                            ),
+                        );
+                    }
+                    painter.line_segment([prev_pos, pos], Stroke::new(stitch_width, seg_color));
+                } else {
+                    painter.circle_filled(pos, (stitch_width * 0.9).max(1.5), seg_color);
+                }
+                if draw_needle_dots && !dimmed {
+                    let dot_alpha = 180;
+                    painter.circle_filled(
+                        pos,
+                        (stitch_width * 0.42).clamp(1.1, 2.0),
+                        Color32::from_rgba_unmultiplied(
+                            seg_color.r(),
+                            seg_color.g(),
+                            seg_color.b(),
+                            dot_alpha,
+                        ),
+                    );
                 }
                 prev = Some(pos);
+                prev_logic = Some((p.x, p.y));
             }
             StitchCommand::ColorChange | StitchCommand::Stop => {
                 thread_index = (thread_index + 1).min(design.threads.len().saturating_sub(1));
                 current_color = effective_canvas_thread_color(
                     design,
                     thread_index,
-                    params.preview_4bpp_colors,
+                    use_4bpp,
                     thread_dimmed(thread_index),
                 );
                 prev = None;
+                prev_logic = None;
             }
             StitchCommand::Other(_) => {
                 prev = None;
+                prev_logic = None;
             }
         }
     }
@@ -4007,7 +5619,7 @@ fn draw_design_path(
     if *visible_stitches < stitch_steps.len()
         && let Some(pos) = needle_pos
     {
-        let needle_color = Color32::from_rgb(245, 158, 11);
+        let needle_color = params.theme.accent_fill;
         let cross_stroke = Stroke::new(1.8_f32, needle_color);
         painter.circle_stroke(pos, 6.0, cross_stroke);
         painter.line_segment(
@@ -4026,168 +5638,297 @@ fn draw_design_path(
         );
     }
 
-    // Top-left floating badge (non-interactable so canvas drag/zoom passes right through)
-    let hover_mm = ui
+    action.hover_mm = ui
         .input(|i| i.pointer.hover_pos())
         .filter(|pos| rect.contains(*pos))
         .map(|pos| {
             let x_mm = ((pos.x - center.x) / scale + design_center_x) * 0.1;
             let y_mm = ((center.y - pos.y) / scale + design_center_y) * 0.1;
-            format!("{x_mm:.1}, {y_mm:.1} mm")
+            (x_mm, y_mm)
         });
+
+    // Top-left floating badge (non-interactable so canvas drag/zoom passes right through)
     egui::Area::new(ui.id().with("canvas_top_left_badge"))
         .order(egui::Order::Middle)
         .interactable(false)
         .fixed_pos(rect.left_top() + Vec2::new(10.0, 10.0))
         .pivot(egui::Align2::LEFT_TOP)
         .show(ui.ctx(), |ui| {
-            egui::Frame::NONE
-                .fill(visuals.window_fill().linear_multiply(0.92))
-                .stroke(visuals.window_stroke())
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(egui::Margin::symmetric(10, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+            hud_frame(params.theme, 14, Margin::symmetric(10, 5)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    accent_badge_frame(params.theme).show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(params.slot_tag)
                                 .monospace()
                                 .strong()
-                                .color(Color32::from_rgb(235, 178, 56)),
+                                .small()
+                                .color(params.theme.accent_text),
                         );
-                        ui.label(&design.name);
-                        if let Some(coords) = hover_mm {
-                            ui.separator();
-                            ui.label(egui::RichText::new(coords).monospace().weak());
+                    });
+                    ui.label(egui::RichText::new(&design.name).strong());
+                });
+            });
+        });
+
+    // Bottom-left heatmap legend when stitch length heatmap is active
+    if params.color_mode == CanvasColorMode::LengthHeatmap {
+        let legend_y = if params.show_scrubber { -56.0 } else { -12.0 };
+        egui::Area::new(ui.id().with("canvas_heatmap_legend"))
+            .order(egui::Order::Middle)
+            .interactable(false)
+            .fixed_pos(rect.left_bottom() + Vec2::new(10.0, legend_y))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .show(ui.ctx(), |ui| {
+                hud_frame(params.theme, 14, Margin::symmetric(10, 5)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(egui::RichText::new("Stitch len:").small().weak());
+                        for (sample_mm, label) in
+                            [(0.6, "<1mm"), (2.2, "1–3.5"), (5.2, "3.5–7"), (8.0, ">7mm")]
+                        {
+                            paint_color_dot(
+                                ui,
+                                heatmap_color(sample_mm, false),
+                                Stroke::new(0.8, visuals.weak_text_color()),
+                            );
+                            ui.label(egui::RichText::new(label).monospace().small());
                         }
                     });
                 });
-        });
+            });
+    }
 
-    // Top-right whisper-quiet floating pill toolbar
+    // Top-right HUD toolbar pill
     let fits_hoop = params.hoop_preset.fits_design(stats);
     egui::Area::new(ui.id().with("path_view_toolbar"))
         .order(egui::Order::Middle)
         .fixed_pos(rect.right_top() + Vec2::new(-10.0, 10.0))
         .pivot(egui::Align2::RIGHT_TOP)
         .show(ui.ctx(), |ui| {
-            egui::Frame::NONE
-                .fill(visuals.window_fill().linear_multiply(0.94))
-                .stroke(visuals.window_stroke())
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(egui::Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let hoop_text = if params.hoop_preset == HoopPreset::Off {
-                            "Hoop Off".to_owned()
-                        } else if fits_hoop {
-                            format!("{} {}", icons::CHECK, params.hoop_preset.short_label())
-                        } else {
-                            format!("{} >{}", icons::WARNING, params.hoop_preset.short_label())
-                        };
-                        let hoop_color = if params.hoop_preset == HoopPreset::Off {
-                            visuals.text_color()
-                        } else if fits_hoop {
-                            Color32::from_rgb(34, 197, 94)
-                        } else {
-                            Color32::from_rgb(239, 68, 68)
-                        };
-                        ui.menu_button(egui::RichText::new(hoop_text).color(hoop_color), |ui| {
-                            for preset in HoopPreset::ALL {
-                                if ui
-                                    .selectable_label(*hoop_preset == preset, preset.menu_label())
-                                    .clicked()
-                                {
-                                    *hoop_preset = preset;
-                                    ui.close();
-                                }
+            hud_frame(params.theme, 14, Margin::symmetric(10, 5)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let hoop_text = if params.hoop_preset == HoopPreset::Off {
+                        "Hoop Off".to_owned()
+                    } else if fits_hoop {
+                        format!("{} {}", icons::CHECK, params.hoop_preset.short_label())
+                    } else {
+                        format!("{} >{}", icons::WARNING, params.hoop_preset.short_label())
+                    };
+                    let hoop_color = if params.hoop_preset == HoopPreset::Off {
+                        visuals.text_color()
+                    } else if fits_hoop {
+                        params.theme.success_fg
+                    } else {
+                        params.theme.error_fg
+                    };
+                    ui.menu_button(egui::RichText::new(hoop_text).color(hoop_color), |ui| {
+                        for preset in HoopPreset::ALL {
+                            if ui
+                                .selectable_label(*hoop_preset == preset, preset.menu_label())
+                                .clicked()
+                            {
+                                *hoop_preset = preset;
+                                ui.close();
                             }
-                        });
-
-                        ui.separator();
-                        if ui.selectable_label(*show_jumps, "Jumps").clicked() {
-                            *show_jumps = !*show_jumps;
-                        }
-                        if ui.selectable_label(*show_cm_grid, "Grid").clicked() {
-                            *show_cm_grid = !*show_cm_grid;
-                        }
-                        if ui
-                            .selectable_label(*preview_4bpp_colors, "4bpp")
-                            .on_hover_text("Toggle Ink/Stitch RGB vs quantized 16-color machine preview palette")
-                            .clicked()
-                        {
-                            *preview_4bpp_colors = !*preview_4bpp_colors;
-                        }
-
-                        ui.separator();
-                        for option in CanvasBackdrop::ALL {
-                            let (dot_rect, dot_resp) =
-                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                            let border = if *backdrop == option {
-                                Stroke::new(2.0_f32, Color32::from_rgb(230, 168, 40))
-                            } else {
-                                Stroke::new(1.0_f32, Color32::from_gray(130))
-                            };
-                            ui.painter()
-                                .circle(dot_rect.center(), 6.0, option.bg_color(), border);
-                            if dot_resp.on_hover_text(option.label()).clicked() {
-                                *backdrop = option;
-                            }
-                        }
-
-                        ui.separator();
-                        if ui.button("Fit").on_hover_text("Reset view (F)").clicked() {
-                            *zoom = 1.0;
-                            *pan = Vec2::ZERO;
                         }
                     });
+
+                    ui.separator();
+                    if ui
+                        .selectable_label(*show_jumps, "Jumps")
+                        .on_hover_text("Toggle jump/trim path overlay (J)")
+                        .clicked()
+                    {
+                        *show_jumps = !*show_jumps;
+                    }
+                    if ui
+                        .selectable_label(*show_cm_grid, "Grid")
+                        .on_hover_text("Toggle 1 cm grid (G)")
+                        .clicked()
+                    {
+                        *show_cm_grid = !*show_cm_grid;
+                    }
+                    let color_mode_options =
+                        CanvasColorMode::ALL.map(|mode| (mode, mode.short_label()));
+                    segmented_pill(
+                        ui,
+                        params.theme,
+                        "canvas_color_mode",
+                        color_mode,
+                        &color_mode_options,
+                    );
+
+                    ui.separator();
+                    for option in CanvasBackdrop::ALL {
+                        let (dot_rect, dot_resp) =
+                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                        if dot_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let border = if *backdrop == option {
+                            Stroke::new(2.0_f32, params.theme.accent_fill)
+                        } else {
+                            Stroke::new(1.0_f32, Color32::from_gray(130))
+                        };
+                        ui.painter()
+                            .circle(dot_rect.center(), 6.0, option.bg_color(), border);
+                        if dot_resp.on_hover_text(option.label()).clicked() {
+                            *backdrop = option;
+                        }
+                    }
+
+                    ui.separator();
+                    if ui.button("Fit").on_hover_text("Reset view (F)").clicked() {
+                        *zoom = 1.0;
+                        *pan = Vec2::ZERO;
+                    }
                 });
+            });
         });
 
-    // Bottom-center slim stitch scrubber pill
+    // Bottom-center stitch scrubber & stop navigator HUD pill
     if params.show_scrubber {
+        let boundaries = color_stop_boundaries(stitch_steps);
+        let total_stops = boundaries.len().max(1);
+        let active_step = (*visible_stitches)
+            .checked_sub(1)
+            .and_then(|idx| stitch_steps.get(idx))
+            .or_else(|| stitch_steps.first());
+        let active_stop_idx = active_step.map_or(0, |s| s.stop_index);
+        let active_kind_label = active_step.map_or("Ready", |s| s.kind.label());
+
         egui::Area::new(ui.id().with("canvas_scrubber_pill"))
             .order(egui::Order::Middle)
             .fixed_pos(Pos2::new(rect.center().x, rect.bottom() - 12.0))
             .pivot(egui::Align2::CENTER_BOTTOM)
             .show(ui.ctx(), |ui| {
-                egui::Frame::NONE
-                    .fill(visuals.window_fill().linear_multiply(0.94))
-                    .stroke(visuals.window_stroke())
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(egui::Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let play_icon = if *stitch_playing {
-                                icons::PAUSE
-                            } else {
-                                icons::PLAY
-                            };
-                            if ui
-                                .button(icon_text(play_icon, TOOLBAR_ICON_SIZE))
-                                .on_hover_text("Play / pause stitch order (Space)")
-                                .clicked()
-                            {
-                                action.toggle_play = true;
-                            }
-                            let before = *visible_stitches;
-                            stitch_scrubber(ui, stitch_steps, visible_stitches);
-                            if *visible_stitches != before {
-                                *stitch_playing = false;
-                                ui.ctx().request_repaint();
-                            }
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}×{} mm · ~{}",
-                                    mm(stats.width),
-                                    mm(stats.height),
-                                    format_duration(params.estimated_seconds)
-                                ))
-                                .monospace(),
-                            );
-                        });
+                hud_frame(params.theme, 16, Margin::symmetric(12, 6)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let play_icon = if *stitch_playing {
+                            icons::PAUSE
+                        } else {
+                            icons::PLAY
+                        };
+                        if ui
+                            .button(icon_text(play_icon, TOOLBAR_ICON_SIZE))
+                            .on_hover_text("Play / pause stitch order (Space)")
+                            .clicked()
+                        {
+                            action.toggle_play = true;
+                        }
+                        ui.menu_button(
+                            egui::RichText::new(params.playback_speed.label())
+                                .monospace()
+                                .small(),
+                            |ui| {
+                                for speed in PlaybackSpeed::ALL {
+                                    if ui
+                                        .selectable_label(
+                                            params.playback_speed == speed,
+                                            speed.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        action.set_speed = Some(speed);
+                                        ui.close();
+                                    }
+                                }
+                            },
+                        )
+                        .response
+                        .on_hover_text("Stitch animation speed");
+
+                        if ui
+                            .add_enabled(
+                                *visible_stitches > 0,
+                                egui::Button::new(icon_text(icons::SKIP_BACK, COMPACT_ICON_SIZE)),
+                            )
+                            .on_hover_text("Jump to previous color stop ([)")
+                            .clicked()
+                        {
+                            action.jump_stop = Some(-1);
+                        }
+
+                        let before = *visible_stitches;
+                        stitch_scrubber(ui, params.theme, design, stitch_steps, visible_stitches);
+                        if *visible_stitches != before {
+                            *stitch_playing = false;
+                            ui.ctx().request_repaint();
+                        }
+
+                        if ui
+                            .add_enabled(
+                                *visible_stitches < stitch_steps.len(),
+                                egui::Button::new(icon_text(
+                                    icons::SKIP_FORWARD,
+                                    COMPACT_ICON_SIZE,
+                                )),
+                            )
+                            .on_hover_text("Jump to next color stop (])")
+                            .clicked()
+                        {
+                            action.jump_stop = Some(1);
+                        }
+
+                        ui.separator();
+                        paint_color_dot(
+                            ui,
+                            thread_color(design, active_stop_idx),
+                            Stroke::new(1.0, visuals.weak_text_color()),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Stop {}/{} · {}",
+                                active_stop_idx + 1,
+                                total_stops,
+                                active_kind_label
+                            ))
+                            .monospace()
+                            .small(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "· {}×{} mm · ~{}",
+                                mm(stats.width),
+                                mm(stats.height),
+                                format_duration(params.estimated_seconds)
+                            ))
+                            .monospace()
+                            .small()
+                            .weak(),
+                        );
                     });
+                });
             });
     }
+}
+
+fn heatmap_color(len_mm: f32, dimmed: bool) -> Color32 {
+    let lerp_rgb = |a: [u8; 3], b: [u8; 3], t: f32| -> [u8; 3] {
+        let t = t.clamp(0.0, 1.0);
+        [
+            (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round() as u8,
+            (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round() as u8,
+            (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8,
+        ]
+    };
+    let cyan = [56, 189, 248];
+    let green = [34, 197, 94];
+    let amber = [245, 158, 11];
+    let red = [239, 68, 68];
+
+    let [r, g, b] = if len_mm < 1.0 {
+        lerp_rgb(cyan, green, len_mm / 1.0)
+    } else if len_mm < 3.5 {
+        lerp_rgb(green, amber, (len_mm - 1.0) / 2.5)
+    } else if len_mm < 7.0 {
+        lerp_rgb(amber, red, (len_mm - 3.5) / 3.5)
+    } else {
+        red
+    };
+    let alpha = if dimmed { 42 } else { 255 };
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
 }
 
 fn effective_canvas_thread_color(
@@ -4414,6 +6155,7 @@ mod tests {
                 valid_fat12_1440,
                 designer1_disk,
                 label: None,
+                disk_title: None,
                 files: Vec::new(),
                 design_names: design_names.into_iter().map(str::to_owned).collect(),
                 menus: Vec::new(),
@@ -4438,6 +6180,7 @@ mod tests {
             valid_fat12_1440: true,
             designer1_disk: true,
             label: Some("DESIGNER1".to_owned()),
+            disk_title: None,
             files: Vec::new(),
             design_names: vec!["Flowers".to_owned()],
             menus: Vec::new(),
@@ -4576,6 +6319,7 @@ mod tests {
                 valid_fat12_1440: true,
                 designer1_disk: true,
                 label: Some("DESIGNER1".to_owned()),
+                disk_title: None,
                 files: Vec::new(),
                 design_names: vec!["Alpha".to_owned(), "ExtraMenuDesign".to_owned()],
                 menus: vec![
@@ -4584,12 +6328,14 @@ mod tests {
                         label: Some("Menu 1".to_owned()),
                         files: Vec::new(),
                         design_names: vec!["Alpha".to_owned()],
+                        designs: Vec::new(),
                     },
                     SlotMenuInspection {
                         index: 2,
                         label: Some("Menu 2".to_owned()),
                         files: Vec::new(),
                         design_names: vec!["ExtraMenuDesign".to_owned()],
+                        designs: Vec::new(),
                     },
                 ],
             }),
@@ -4727,5 +6473,215 @@ mod tests {
         assert_eq!(format_duration(45.0), "45s");
         assert_eq!(format_duration(680.0), "11m 20s");
         assert_eq!(format_duration(3900.0), "1h 05m");
+    }
+
+    #[test]
+    fn gui_settings_round_trips_all_preferences_and_recents() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("designer1-rs/gui.toml");
+        let settings = GuiSettings {
+            last_open_dir: Some(PathBuf::from(r#"/tmp/embroidery "one""#)),
+            density: Density::Compact,
+            dark_mode: false,
+            canvas_backdrop: CanvasBackdrop::DarkSlate,
+            auto_reload_folder: true,
+            playback_speed: PlaybackSpeed::Fast4x,
+            recent_paths: vec![
+                PathBuf::from(r#"/tmp/folder "two""#),
+                PathBuf::from("/tmp/design.shv"),
+            ],
+        };
+        settings.save_to(&settings_path).unwrap();
+        let reloaded = GuiSettings::load_from(&settings_path);
+        assert_eq!(reloaded, settings);
+    }
+
+    #[test]
+    fn gui_settings_falls_back_to_legacy_density_file_and_preserves_keys_on_dir_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("gui.toml");
+        fs::write(settings_path.with_file_name("density"), "Spacious\n").unwrap();
+
+        let from_legacy = GuiSettings::load_from(&settings_path);
+        assert_eq!(from_legacy.density, Density::Spacious);
+
+        let full = GuiSettings {
+            last_open_dir: Some(PathBuf::from("/tmp/old")),
+            density: Density::Compact,
+            dark_mode: false,
+            canvas_backdrop: CanvasBackdrop::MachineAmber,
+            auto_reload_folder: true,
+            playback_speed: PlaybackSpeed::Fast2x,
+            recent_paths: vec![PathBuf::from("/tmp/recent.json")],
+        };
+        full.save_to(&settings_path).unwrap();
+        save_last_open_dir_to(&settings_path, Path::new("/tmp/new-folder")).unwrap();
+
+        let updated = GuiSettings::load_from(&settings_path);
+        assert_eq!(
+            updated.last_open_dir.as_deref(),
+            Some(Path::new("/tmp/new-folder"))
+        );
+        assert_eq!(updated.density, Density::Compact);
+        assert!(!updated.dark_mode);
+        assert_eq!(updated.canvas_backdrop, CanvasBackdrop::MachineAmber);
+        assert!(updated.auto_reload_folder);
+        assert_eq!(updated.playback_speed, PlaybackSpeed::Fast2x);
+        assert_eq!(
+            updated.recent_paths,
+            vec![PathBuf::from("/tmp/recent.json")]
+        );
+    }
+
+    #[test]
+    fn merge_reloaded_disk_designs_preserves_order_labels_and_shv_color_overrides() {
+        let prev_beta = DiskDesignInput {
+            slot: 1,
+            source: PathBuf::from("b.json"),
+            label: "CustomBeta".to_owned(),
+            design: {
+                let mut d = sample_design("Beta", 100);
+                d.threads[0] = d.threads[0].with_shv_override(3).unwrap();
+                d
+            },
+        };
+        let prev_alpha = DiskDesignInput {
+            slot: 2,
+            source: PathBuf::from("a.json"),
+            label: "Alpha".to_owned(),
+            design: sample_design("Alpha", 100),
+        };
+        let reloaded = vec![
+            DiskDesignInput {
+                slot: 1,
+                source: PathBuf::from("a.json"),
+                label: "Alpha".to_owned(),
+                design: sample_design("Alpha", 100),
+            },
+            DiskDesignInput {
+                slot: 2,
+                source: PathBuf::from("b.json"),
+                label: "Beta".to_owned(),
+                design: sample_design("Beta", 100),
+            },
+            DiskDesignInput {
+                slot: 3,
+                source: PathBuf::from("c.json"),
+                label: "Gamma".to_owned(),
+                design: sample_design("Gamma", 100),
+            },
+        ];
+
+        let merged = merge_reloaded_disk_designs(reloaded, &[prev_beta, prev_alpha]);
+        let sources: Vec<&Path> = merged.iter().map(|d| d.source.as_path()).collect();
+        assert_eq!(
+            sources,
+            vec![
+                Path::new("b.json"),
+                Path::new("a.json"),
+                Path::new("c.json")
+            ]
+        );
+        let slots: Vec<u8> = merged.iter().map(|d| d.slot).collect();
+        assert_eq!(slots, vec![1, 2, 3]);
+        assert_eq!(merged[0].label, "CustomBeta");
+        assert!(merged[0].design.threads[0].has_shv_override());
+        assert_eq!(merged[0].design.threads[0].shv_color().index, 3);
+    }
+
+    #[test]
+    fn headless_ui_renders_loaded_folder_dark_light_heatmap_and_gotek_preview() {
+        use crate::disk::DiskExportOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        fs::create_dir_all(&folder).unwrap();
+
+        let sample_json = r##"{
+            "threadlist": [
+                {"color": "#dc2626", "description": "Red", "catalog_number": null, "brand": null},
+                {"color": "#2563eb", "description": "Blue", "catalog_number": null, "brand": null}
+            ],
+            "stitches": [
+                [0.0, 0.0, "JUMP"],
+                [40.0, 0.0, "STITCH"],
+                [40.0, 40.0, "STITCH"],
+                [40.0, 40.0, "COLOR_CHANGE"],
+                [80.0, 40.0, "STITCH"],
+                [80.0, 80.0, "STITCH"],
+                [80.0, 80.0, "END"]
+            ]
+        }"##;
+        let alpha_path = folder.join("alpha.json");
+        let beta_path = folder.join("beta.json");
+        fs::write(&alpha_path, sample_json).unwrap();
+        fs::write(&beta_path, sample_json).unwrap();
+
+        let disk_dir = dir.path().join("disk_export");
+        fs::create_dir_all(&disk_dir).unwrap();
+        let mut app = Designer1App::default();
+        app.load_folder(folder.clone());
+        assert_eq!(app.disk_designs.len(), 2);
+
+        let export = export_single_menu_disk_from_designs(
+            &disk_dir,
+            &app.disk_designs,
+            &DiskExportOptions::default(),
+        )
+        .unwrap();
+        let slot_img = dir.path().join("slot01.img");
+        create_designer_disk_image(&disk_dir, &export.written_files, &slot_img, None).unwrap();
+        let blank_img = dir.path().join("blank.img");
+        crate::gotek::create_blank_image(&blank_img, Some("BLANK")).unwrap();
+        let blank_bytes = fs::read(&blank_img).unwrap();
+        let bank_path = dir.path().join("bank.img");
+        let mut bank_bytes = vec![0u8; 3_145_728];
+        bank_bytes[..blank_bytes.len()].copy_from_slice(&blank_bytes);
+        fs::write(&bank_path, bank_bytes).unwrap();
+        write_slot(&bank_path, 1, &slot_img).unwrap();
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions());
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0))),
+            ..Default::default()
+        };
+
+        app.dark_mode = true;
+        app.apply_visuals(&ctx);
+        app.canvas_color_mode = CanvasColorMode::ThreadRgb;
+        let _ = ctx.run_ui(raw.clone(), |ui| app.show_app_ui(ui));
+
+        app.dark_mode = false;
+        app.apply_visuals(&ctx);
+        app.canvas_color_mode = CanvasColorMode::LengthHeatmap;
+        let _ = ctx.run_ui(raw.clone(), |ui| app.show_app_ui(ui));
+
+        app.remap_thread_shv_color(0, Some(5));
+        assert_eq!(app.design.as_ref().unwrap().threads[0].shv_color().index, 5);
+        app.reset_all_thread_overrides();
+        assert!(!app.design.as_ref().unwrap().threads[0].has_shv_override());
+
+        let before = app.visible_stitches;
+        app.jump_to_adjacent_stop(-1);
+        assert!(app.visible_stitches < before);
+        app.jump_to_adjacent_stop(1);
+        assert_eq!(app.visible_stitches, before);
+
+        app.inspector_tab = InspectorTab::Gotek;
+        app.gotek_device_path = bank_path.display().to_string();
+        app.gotek_slot = 1;
+        app.gotek_slot_inspection = Some(inspect_slot(&bank_path, 1).unwrap());
+        let _ = ctx.run_ui(raw.clone(), |ui| app.show_app_ui(ui));
+
+        let entry = app.gotek_slot_inspection.as_ref().unwrap().menus[0].designs[0].clone();
+        app.preview_gotek_slot_design(&bank_path, 1, &entry);
+        assert!(app.stashed_folder.is_some());
+        assert!(app.gotek_preview_source.is_some());
+        let _ = ctx.run_ui(raw, |ui| app.show_app_ui(ui));
+
+        app.restore_stashed_folder();
+        assert!(app.disk_root.is_some());
+        assert!(app.stashed_folder.is_none());
     }
 }

@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use designer1_tools::gotek::{
-    GotekOptions, check_gotek_device, create_blank_image, init_workspace, inspect_image,
-    pack_workspace, read_slot, verify_slot, verify_workspace_slots, write_slot,
-    write_workspace_slots,
+    GotekOptions, check_gotek_device, create_blank_image, extract_slot_files, init_workspace,
+    inspect_image, inspect_slot, pack_workspace, read_slot, verify_slot, verify_workspace_slots,
+    write_slot, write_workspace_slots,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -41,6 +41,14 @@ fn main() -> Result<()> {
         }
         Command::CheckDevice(args) => {
             let report = check_gotek_device(&args.device)?;
+            print_report(cli.json, &report)
+        }
+        Command::InspectSlot(args) => {
+            let report = inspect_slot(&args.device, args.slot)?;
+            print_report(cli.json, &report)
+        }
+        Command::ExtractSlot(args) => {
+            let report = extract_slot_files(&args.device, args.slot, &args.output)?;
             print_report(cli.json, &report)
         }
         Command::ReadSlot(args) => {
@@ -120,6 +128,10 @@ enum Command {
     InspectImage(InspectImageArgs),
     /// Check whether a raw device or bank file looks like initialized Gotek media.
     CheckDevice(DeviceArgs),
+    /// Inspect the FAT12 directory and Designer 1 menus inside one Gotek slot.
+    InspectSlot(InspectSlotArgs),
+    /// Extract all files from one Gotek slot into a directory.
+    ExtractSlot(ExtractSlotArgs),
     /// Read one fixed Gotek slot from a raw device or bank file.
     ReadSlot(ReadSlotArgs),
     /// Write one 1.44MB image to one fixed Gotek slot.
@@ -155,6 +167,20 @@ struct InspectImageArgs {
 #[derive(Debug, Args)]
 struct DeviceArgs {
     device: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct InspectSlotArgs {
+    device: PathBuf,
+    slot: u16,
+}
+
+#[derive(Debug, Args)]
+struct ExtractSlotArgs {
+    device: PathBuf,
+    slot: u16,
+    #[arg(short, long)]
+    output: PathBuf,
 }
 
 #[derive(Debug, Args)]

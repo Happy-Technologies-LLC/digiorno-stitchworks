@@ -95,12 +95,21 @@ pub struct ImageInspection {
     pub files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SlotDesignFile {
+    pub path: String,
+    pub file_name: String,
+    pub design_name: String,
+    pub size_bytes: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SlotMenuInspection {
     pub index: u8,
     pub label: Option<String>,
     pub files: Vec<String>,
     pub design_names: Vec<String>,
+    pub designs: Vec<SlotDesignFile>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,9 +119,20 @@ pub struct SlotInspection {
     pub valid_fat12_1440: bool,
     pub designer1_disk: bool,
     pub label: Option<String>,
+    pub disk_title: Option<String>,
     pub files: Vec<String>,
     pub design_names: Vec<String>,
     pub menus: Vec<SlotMenuInspection>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SlotExtractReport {
+    pub device: PathBuf,
+    pub slot: u16,
+    pub output_dir: PathBuf,
+    pub label: Option<String>,
+    pub disk_title: Option<String>,
+    pub extracted_files: Vec<String>,
 }
 
 impl SlotInspection {
@@ -442,6 +462,11 @@ pub fn inspect_slot(device: &Path, slot: u16) -> Result<SlotInspection> {
         .map(|record| record.path.clone())
         .collect::<Vec<_>>();
     let designer1_disk = valid_fat12_1440 && is_designer1_disk(&discovered_files);
+    let disk_title = if valid_fat12_1440 {
+        read_slot_phv_title(&data, &records)
+    } else {
+        None
+    };
     let menus = if designer1_disk {
         read_slot_menu_inspections(&data, &records)
     } else {
@@ -463,9 +488,74 @@ pub fn inspect_slot(device: &Path, slot: u16) -> Result<SlotInspection> {
         valid_fat12_1440,
         designer1_disk,
         label,
+        disk_title,
         files,
         design_names,
         menus,
+    })
+}
+
+pub fn read_slot_file(device: &Path, slot: u16, inner_path: &str) -> Result<Vec<u8>> {
+    let data = read_slot_bytes(device, slot)?;
+    if !is_valid_fat12_1440(&data) {
+        bail!("slot {slot} is not a valid 1.44 MB FAT12 disk");
+    }
+    let normalized_target = inner_path.replace('\\', "/");
+    let target = normalized_target.trim_start_matches('/');
+    let records = read_all_file_records(&data);
+    let record = records
+        .iter()
+        .find(|record| record.path.replace('\\', "/").eq_ignore_ascii_case(target))
+        .with_context(|| format!("file {target:?} not found in slot {slot}"))?;
+    read_fat_file_bytes(&data, record)
+        .with_context(|| format!("failed to read {target:?} from slot {slot}"))
+}
+
+pub fn extract_slot_files(
+    device: &Path,
+    slot: u16,
+    output_dir: &Path,
+) -> Result<SlotExtractReport> {
+    let data = read_slot_bytes(device, slot)?;
+    if !is_valid_fat12_1440(&data) {
+        bail!("slot {slot} is not a valid 1.44 MB FAT12 disk");
+    }
+    let (label, _) = read_root_entries(&data);
+    let records = read_all_file_records(&data);
+    let disk_title = read_slot_phv_title(&data, &records);
+
+    fs::create_dir_all(output_dir).with_context(|| format!("creating {}", output_dir.display()))?;
+
+    let mut extracted_files = Vec::with_capacity(records.len());
+    for record in &records {
+        let normalized = record.path.replace('\\', "/");
+        let mut rel = PathBuf::new();
+        for component in Path::new(&normalized).components() {
+            match component {
+                std::path::Component::Normal(part) if !part.is_empty() => rel.push(part),
+                _ => bail!("unsafe path {:?} in slot {slot}", record.path),
+            }
+        }
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let dest = output_dir.join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let bytes = read_fat_file_bytes(&data, record)
+            .with_context(|| format!("failed to read {} from slot {slot}", record.path))?;
+        fs::write(&dest, bytes).with_context(|| format!("writing {}", dest.display()))?;
+        extracted_files.push(normalized);
+    }
+
+    Ok(SlotExtractReport {
+        device: device.to_path_buf(),
+        slot,
+        output_dir: output_dir.to_path_buf(),
+        label,
+        disk_title,
+        extracted_files,
     })
 }
 
@@ -1180,19 +1270,36 @@ fn read_slot_menu_inspections(data: &[u8], files: &[FatFileRecord]) -> Vec<SlotM
                 .find(|file| file.path.eq_ignore_ascii_case(&mhv_name))
                 .and_then(|file| read_fat_file_bytes(data, file))
                 .and_then(|bytes| read_mhv_label(&bytes));
-            let mut design_names = menu_files
+            let mut designs = Vec::new();
+            for file in menu_files
                 .iter()
                 .filter(|file| file.path.to_ascii_uppercase().ends_with(".SHV"))
-                .filter_map(|file| {
-                    read_fat_file_bytes(data, file)
-                        .and_then(|bytes| read_shv_name(&bytes).ok())
-                        .or_else(|| {
-                            Path::new(&file.path)
-                                .file_stem()
-                                .and_then(OsStr::to_str)
-                                .map(str::to_owned)
-                        })
-                })
+            {
+                let design_name = read_fat_file_bytes(data, file)
+                    .and_then(|bytes| read_shv_name(&bytes).ok())
+                    .or_else(|| {
+                        Path::new(&file.path)
+                            .file_stem()
+                            .and_then(OsStr::to_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| file.path.clone());
+                let file_name = Path::new(&file.path)
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .unwrap_or(&file.path)
+                    .to_owned();
+                designs.push(SlotDesignFile {
+                    path: file.path.replace('\\', "/"),
+                    file_name,
+                    design_name,
+                    size_bytes: file.size,
+                });
+            }
+            designs.sort_by_key(|entry| entry.path.to_ascii_uppercase());
+            let mut design_names = designs
+                .iter()
+                .map(|entry| entry.design_name.clone())
                 .collect::<Vec<_>>();
             design_names.sort_by_key(|name| name.to_ascii_uppercase());
             SlotMenuInspection {
@@ -1200,9 +1307,41 @@ fn read_slot_menu_inspections(data: &[u8], files: &[FatFileRecord]) -> Vec<SlotM
                 label,
                 files: menu_files.iter().map(|file| file.path.clone()).collect(),
                 design_names,
+                designs,
             }
         })
         .collect()
+}
+
+fn read_slot_phv_title(data: &[u8], records: &[FatFileRecord]) -> Option<String> {
+    records
+        .iter()
+        .find(|record| {
+            record
+                .path
+                .replace('\\', "/")
+                .eq_ignore_ascii_case("MENU_SEL.PHV")
+        })
+        .and_then(|record| read_fat_file_bytes(data, record))
+        .and_then(|bytes| read_phv_disk_title(&bytes))
+}
+
+fn read_phv_disk_title(bytes: &[u8]) -> Option<String> {
+    const TITLE_OFFSET: usize = 0x5a;
+    const TITLE_WIDTH: usize = 24;
+    const TITLE_COUNT: usize = 16;
+    for index in 0..TITLE_COUNT {
+        let start = TITLE_OFFSET + index * TITLE_WIDTH;
+        let end = start + TITLE_WIDTH;
+        let raw = bytes.get(start..end)?;
+        let title = String::from_utf8_lossy(raw)
+            .trim_matches(['\0', ' '])
+            .to_owned();
+        if !title.is_empty() {
+            return Some(title);
+        }
+    }
+    None
 }
 
 fn read_mhv_label(bytes: &[u8]) -> Option<String> {
@@ -2056,6 +2195,63 @@ mod tests {
         let dir_offset = cluster_offset(menu_cluster);
         assert_eq!(&bytes[dir_offset..dir_offset + 11], b".          ");
         assert_eq!(&bytes[dir_offset + 32..dir_offset + 43], b"..         ");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reads_and_extracts_slot_files_and_phv_title() {
+        let dir = temp_dir("extract_slot");
+        let disk = dir.join("disk");
+        fs::create_dir_all(disk.join("MENU_01")).unwrap();
+        for menu in 2..=4 {
+            let menu_dir = disk.join(format!("MENU_{menu:02}"));
+            fs::create_dir_all(&menu_dir).unwrap();
+            fs::write(menu_dir.join(format!("MENU_{menu:02}.MHV")), b"menu").unwrap();
+        }
+        let mut phv = vec![0u8; 0x01da];
+        phv[0x5a..0x65].copy_from_slice(b"Summer Disk");
+        fs::write(disk.join("MENU_SEL.PHV"), &phv).unwrap();
+        fs::write(disk.join("MENU_01/MENU_01.MHV"), b"menu1").unwrap();
+        let shv_bytes = test_shv_with_name("Sunflower");
+        fs::write(disk.join("MENU_01/DES01_01.SHV"), &shv_bytes).unwrap();
+
+        let image = dir.join("slot.img");
+        let written = vec![
+            disk.join("MENU_SEL.PHV"),
+            disk.join("MENU_01"),
+            disk.join("MENU_02"),
+            disk.join("MENU_03"),
+            disk.join("MENU_04"),
+        ];
+        create_designer_disk_image(&disk, &written, &image, Some("SUMMER")).unwrap();
+
+        let bank = dir.join("bank.bin");
+        let mut bank_bytes = vec![0u8; SLOT_STRIDE + FLOPPY_SIZE];
+        let blank = build_fat12_image(&[], Some("BLANK")).unwrap();
+        bank_bytes[..FLOPPY_SIZE].copy_from_slice(&blank);
+        bank_bytes[SLOT_STRIDE..SLOT_STRIDE + FLOPPY_SIZE]
+            .copy_from_slice(&fs::read(&image).unwrap());
+        fs::write(&bank, bank_bytes).unwrap();
+
+        let inspected = inspect_slot(&bank, 1).unwrap();
+        assert_eq!(inspected.disk_title.as_deref(), Some("Summer Disk"));
+        let menu1 = inspected.menu(1).unwrap();
+        assert_eq!(menu1.designs.len(), 1);
+        assert_eq!(menu1.designs[0].path, "MENU_01/DES01_01.SHV");
+        assert_eq!(menu1.designs[0].design_name, "Sunflower");
+
+        let read_back = read_slot_file(&bank, 1, "menu_01\\des01_01.shv").unwrap();
+        assert_eq!(read_back, shv_bytes);
+        assert!(read_slot_file(&bank, 1, "MENU_01/MISSING.SHV").is_err());
+
+        let extract_dir = dir.join("extracted");
+        let extract_report = extract_slot_files(&bank, 1, &extract_dir).unwrap();
+        assert_eq!(extract_report.disk_title.as_deref(), Some("Summer Disk"));
+        assert_eq!(
+            fs::read(extract_dir.join("MENU_01/DES01_01.SHV")).unwrap(),
+            shv_bytes
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }

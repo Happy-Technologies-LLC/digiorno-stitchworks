@@ -8,7 +8,8 @@ fn main() -> anyhow::Result<()> {
 
     if launch_gui {
         args.remove(1);
-        designer1_tools::gui::run().map_err(anyhow::Error::from)
+        let initial_path = args.get(1).map(std::path::PathBuf::from);
+        designer1_tools::gui::run_with_path(initial_path).map_err(anyhow::Error::from)
     } else {
         designer1_tools::cli::run_from(args)
     }
