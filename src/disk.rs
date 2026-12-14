@@ -1,11 +1,14 @@
-use crate::inkstitch::{LoadOptions, load_inkstitch_json_file};
+use crate::inkstitch::LoadOptions;
 use crate::model::{Design, InputYAxis, SignatureMode, StitchCommand};
 use crate::preview::{DESIGNER1_PALETTE, quantized_thread_index};
 use crate::shv::{OFFICIAL_NOTICE, ShvOptions, ZERO_NOTICE, build_shv, validate_generated_shv};
+use crate::svg::load_design_source_file;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const MAX_MENU_DESIGNS: usize = 6;
@@ -114,20 +117,20 @@ pub fn load_disk_designs(
     options: &DiskExportOptions,
 ) -> Result<Vec<DiskDesignInput>> {
     let root_dir = root_dir.as_ref();
-    let paths = discover_json_files(root_dir)?;
+    let paths = discover_design_files(root_dir)?;
     if paths.is_empty() {
-        bail!("no JSON files found in {}", root_dir.display());
+        bail!("no SVG or JSON files found in {}", root_dir.display());
     }
     if paths.len() > MAX_MENU_DESIGNS {
         bail!(
-            "single-menu disk export supports at most {MAX_MENU_DESIGNS} JSON files; found {}",
+            "single-menu disk export supports at most {MAX_MENU_DESIGNS} design files; found {}",
             paths.len()
         );
     }
 
     let mut designs = Vec::with_capacity(paths.len());
     for (idx, path) in paths.into_iter().enumerate() {
-        let design = load_inkstitch_json_file(&path, &options.load_options())?;
+        let design = load_design_source_file(&path, &options.load_options())?;
         designs.push(DiskDesignInput {
             slot: (idx + 1) as u8,
             source: path,
@@ -279,27 +282,62 @@ pub fn build_menu_assets(
     Ok(assets)
 }
 
-fn discover_json_files(root_dir: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn discover_design_files(root_dir: &Path) -> Result<Vec<PathBuf>> {
     if !root_dir.is_dir() {
         bail!("{} is not a directory", root_dir.display());
     }
-    let mut paths = Vec::new();
+    let mut by_stem: HashMap<String, PathBuf> = HashMap::new();
     for entry in
         fs::read_dir(root_dir).with_context(|| format!("reading {}", root_dir.display()))?
     {
         let entry = entry?;
         let path = entry.path();
-        if path.is_file()
-            && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        {
-            paths.push(path);
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        let is_svg = ext.as_deref() == Some("svg");
+        let is_json = ext.as_deref() == Some("json");
+        if !is_svg && !is_json {
+            continue;
+        }
+        if is_svg && is_generated_preview_svg(&path) {
+            continue;
+        }
+        let stem_key = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if is_svg {
+            // Prefer editable .svg over same-stem .json export.
+            by_stem.insert(stem_key, path);
+        } else {
+            by_stem.entry(stem_key).or_insert(path);
         }
     }
+    let mut paths: Vec<PathBuf> = by_stem.into_values().collect();
     paths.sort_by(compare_paths_case_insensitive);
     Ok(paths)
+}
+
+fn is_generated_preview_svg(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 512];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.contains("data-designer1-generated=") && !is_svg_path_forced_source(&head)
+}
+
+fn is_svg_path_forced_source(_head: &str) -> bool {
+    false
 }
 
 fn compare_paths_case_insensitive(a: &PathBuf, b: &PathBuf) -> Ordering {
@@ -1003,7 +1041,33 @@ mod tests {
         let dir = temp_test_dir("empty");
         fs::create_dir_all(&dir).unwrap();
         let err = export_single_menu_disk(&dir, &DiskExportOptions::default()).unwrap_err();
-        assert!(err.to_string().contains("no JSON files"));
+        assert!(err.to_string().contains("no SVG or JSON files"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discover_deduplicates_svg_over_json_and_skips_generated_previews() {
+        let dir = temp_test_dir("svg_dedup");
+        fs::create_dir_all(&dir).unwrap();
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="30mm" height="30mm" viewBox="0 0 30 30"><rect x="5" y="5" width="20" height="20" fill="#0e5fbb"/></svg>"##;
+        let generated_preview = r##"<svg xmlns="http://www.w3.org/2000/svg" data-designer1-generated="preview" width="100" height="100" viewBox="0 0 100 100"><rect width="100%" height="100%" fill="#f8fafc"/></svg>"##;
+
+        fs::write(dir.join("badge.svg"), svg).unwrap();
+        fs::write(dir.join("badge.json"), sample_json("BadgeJson")).unwrap();
+        fs::write(dir.join("badge-preview.svg"), generated_preview).unwrap();
+        fs::write(dir.join("only_json.json"), sample_json("OnlyJson")).unwrap();
+
+        let designs = load_disk_designs(&dir, &DiskExportOptions::default()).unwrap();
+        assert_eq!(designs.len(), 2);
+        assert_eq!(designs[0].source.file_name().unwrap(), "badge.svg");
+        assert_eq!(designs[1].source.file_name().unwrap(), "only_json.json");
+
+        let report = export_single_menu_disk_from_designs(&dir, &designs, &DiskExportOptions::default()).unwrap();
+        assert_eq!(report.designs.len(), 2);
+        for d in report.designs {
+            let bytes = fs::read(d.output).unwrap();
+            validate_generated_shv(&bytes).unwrap();
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

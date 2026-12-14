@@ -369,7 +369,7 @@ pub fn render_design_svg(design: &Design, options: &SvgPreviewOptions) -> String
         false,
     );
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" data-designer1-generated="preview" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
   <rect width="100%" height="100%" fill="#f8fafc"/>
 {layers}</svg>
 "##
@@ -508,7 +508,7 @@ pub fn render_sew_out_sheet_svg(design: &Design, shv_report: Option<&ShvReadback
     }
 
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{sheet_w}" height="{sheet_h}" viewBox="0 0 {sheet_w} {sheet_h}">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" data-designer1-generated="preview" width="{sheet_w}" height="{sheet_h}" viewBox="0 0 {sheet_w} {sheet_h}">
   <defs>
     <clipPath id="preview_clip">
       <rect x="{px:.1}" y="{py:.1}" width="{pw:.1}" height="{ph:.1}" rx="8"/>

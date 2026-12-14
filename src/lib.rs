@@ -6,6 +6,7 @@
 //! - [`model`] contains shared domain types for stitches, threads, and options.
 //! - [`preview`] renders SVG previews and machine-style preview bitmaps.
 //! - [`shv`] writes and validates Designer 1 `SHV` files.
+//! - [`svg`] parses SVG files and digitizes running, satin, tatami, and lettering stitches.
 //! - [`disk`] exports Designer 1 disk/menu assets such as `PHV` and `MHV`.
 //! - [`gotek`] builds FAT12 floppy images and manages Gotek slot workflows.
 //! - [`cli`] and [`gui`] provide reusable entrypoints for the binary frontends.
@@ -24,4 +25,5 @@ pub mod inkstitch;
 pub mod model;
 pub mod preview;
 pub mod shv;
+pub mod svg;
 pub mod updater;

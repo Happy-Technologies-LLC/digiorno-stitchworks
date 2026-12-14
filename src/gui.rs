@@ -13,7 +13,7 @@ use crate::gui_theme::{
     Density, StudioTheme, accent_badge_frame, apply_studio_visuals, card_frame, hud_frame,
     segmented_control, segmented_pill,
 };
-use crate::inkstitch::{LoadOptions, load_inkstitch_json_file};
+use crate::inkstitch::LoadOptions;
 use crate::model::{
     Design, DesignStats, InputYAxis, PreflightSeverity, SignatureMode, StitchCommand, Thread,
 };
@@ -22,8 +22,13 @@ use crate::preview::{
     render_sew_out_sheet_svg,
 };
 use crate::shv::{
-    ShvOptions, ShvReadbackReport, ShvStep, build_shv_with_threads, color_stop_boundaries,
-    decode_stitch_path, parse_generated_shv, validate_generated_shv,
+    ShvOptions, ShvReadbackReport, ShvStep, ShvStepKind, build_shv_with_threads,
+    color_stop_boundaries, decode_stitch_path, parse_generated_shv, validate_generated_shv,
+};
+use crate::svg::{
+    EmbroideryFontId, LetterTrimMode, RailReverseMode, StandaloneLettering, StitchKindChoice,
+    SvgCompileReport, SvgElementSummary, SvgStitchRecipe, UnderlayMode, compile_svg_file,
+    is_svg_path, save_sidecar_recipe, sidecar_recipe_path,
 };
 use crate::updater::{self, PreparedUpdate, UpdateInfo};
 use eframe::egui;
@@ -43,6 +48,7 @@ const SETTINGS_FILE: &str = "gui.toml";
 const GOTEK_INSPECTION_DEBOUNCE: Duration = Duration::from_millis(250);
 const GOTEK_INSPECTION_POLL: Duration = Duration::from_millis(40);
 const FOLDER_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const SVG_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const MAX_RECENT_PATHS: usize = 8;
 const DISK_TITLE_MAX_BYTES: usize = 24;
 const MENU_LABEL_MAX_BYTES: usize = 12;
@@ -150,6 +156,7 @@ struct GuiSettings {
     dark_mode: bool,
     canvas_backdrop: CanvasBackdrop,
     auto_reload_folder: bool,
+    live_watch: bool,
     playback_speed: PlaybackSpeed,
     recent_paths: Vec<PathBuf>,
 }
@@ -162,6 +169,7 @@ impl Default for GuiSettings {
             dark_mode: true,
             canvas_backdrop: CanvasBackdrop::LinenLight,
             auto_reload_folder: false,
+            live_watch: true,
             playback_speed: PlaybackSpeed::Normal,
             recent_paths: Vec::new(),
         }
@@ -264,6 +272,7 @@ impl GotekExportMode {
 enum InspectorTab {
     #[default]
     Design,
+    Stitcher,
     Gotek,
 }
 
@@ -476,13 +485,20 @@ struct Designer1App {
     dark_mode: bool,
     density: Density,
     auto_reload_folder: bool,
+    live_watch: bool,
     persist_settings: bool,
     recent_paths: Vec<PathBuf>,
     folder_snapshot: Vec<FolderFileSnapshot>,
     folder_changed_on_disk: bool,
+    source_snapshot: Vec<FolderFileSnapshot>,
+    source_changed_on_disk: bool,
     last_folder_poll: Instant,
     stashed_folder: Option<StashedFolderWorkspace>,
     gotek_preview_source: Option<(u16, String)>,
+    svg_report: Option<SvgCompileReport>,
+    selected_svg_element: Option<String>,
+    hovered_svg_element: Option<String>,
+    stitcher_color_draft: (String, String),
     inspector_tab: InspectorTab,
     lcd_view: LcdView,
     show_shortcuts_window: bool,
@@ -560,13 +576,20 @@ impl Default for Designer1App {
             dark_mode: true,
             density: Density::default(),
             auto_reload_folder: false,
+            live_watch: true,
             persist_settings: false,
             recent_paths: Vec::new(),
             folder_snapshot: Vec::new(),
             folder_changed_on_disk: false,
+            source_snapshot: Vec::new(),
+            source_changed_on_disk: false,
             last_folder_poll: Instant::now(),
             stashed_folder: None,
             gotek_preview_source: None,
+            svg_report: None,
+            selected_svg_element: None,
+            hovered_svg_element: None,
+            stitcher_color_draft: (String::new(), String::new()),
             inspector_tab: InspectorTab::Design,
             lcd_view: LcdView::MhvGrid,
             show_shortcuts_window: false,
@@ -592,7 +615,7 @@ impl Default for Designer1App {
             gotek_inspection_loading: false,
             gotek_pending_confirm: None,
             gotek_write_job: None,
-            status: "Open a JSON, SHV, or disk folder — or inspect Gotek slots on the right."
+            status: "Open an SVG, JSON, SHV, or disk folder — or browse Gotek slots on the right."
                 .to_owned(),
             error: None,
             update_state: UpdateState::Idle,
@@ -631,7 +654,7 @@ impl Designer1App {
         self.handle_dropped_files(&ctx);
         self.handle_keyboard_shortcuts(&ctx);
         self.advance_stitch_playback(&ctx);
-        self.poll_folder_changes(&ctx);
+        self.poll_workspace_changes(&ctx);
         self.update_gotek_write_job(&ctx);
         self.update_gotek_slot_inspection(&ctx);
         self.poll_app_update(&ctx);
@@ -695,6 +718,7 @@ impl Designer1App {
         app.dark_mode = settings.dark_mode;
         app.canvas_backdrop = settings.canvas_backdrop;
         app.auto_reload_folder = settings.auto_reload_folder;
+        app.live_watch = settings.live_watch;
         app.playback_speed = settings.playback_speed;
         app.recent_paths = settings.recent_paths;
         if let Some(dir) = settings.last_open_dir.as_ref().filter(|p| p.is_dir()) {
@@ -727,6 +751,7 @@ impl Designer1App {
             dark_mode: self.dark_mode,
             canvas_backdrop: self.canvas_backdrop,
             auto_reload_folder: self.auto_reload_folder,
+            live_watch: self.live_watch,
             playback_speed: self.playback_speed,
             recent_paths: self.recent_paths.clone(),
         };
@@ -872,7 +897,7 @@ impl Designer1App {
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.to_ascii_lowercase());
         match ext.as_deref() {
-            Some("json") => self.load_json_file(path),
+            Some("svg") | Some("json") => self.load_source_file(path),
             Some("shv") => self.load_shv_file(path),
             Some("img") => {
                 if let Some(parent) = path.parent() {
@@ -887,7 +912,7 @@ impl Designer1App {
             }
             _ => {
                 self.error = Some(format!(
-                    "Unsupported file: {} (expected folder, .json, .shv, or .img)",
+                    "Unsupported file: {} (expected folder, .svg, .json, .shv, or .img)",
                     path.display()
                 ));
             }
@@ -933,7 +958,7 @@ impl Designer1App {
                             ui.add_space(6.0);
                             ui.heading("Drop to open in Designer 1 Studio");
                             ui.label(
-                                egui::RichText::new("Supports .json, .shv, .img, or a disk folder")
+                                egui::RichText::new("Supports .svg, .json, .shv, .img, or a disk folder")
                                     .weak(),
                             );
                             let names = hovered
@@ -957,32 +982,102 @@ impl Designer1App {
             });
     }
 
-    fn poll_folder_changes(&mut self, ctx: &egui::Context) {
-        let Some(root) = self.disk_root.clone() else {
-            return;
+    fn poll_workspace_changes(&mut self, ctx: &egui::Context) {
+        let has_svg = self.input_path.as_deref().is_some_and(is_svg_path)
+            || self.disk_designs.iter().any(|d| is_svg_path(&d.source));
+        let poll_interval = if has_svg {
+            SVG_WATCH_POLL_INTERVAL
+        } else {
+            FOLDER_POLL_INTERVAL
         };
-        let now = Instant::now();
-        if now.duration_since(self.last_folder_poll) < FOLDER_POLL_INTERVAL {
-            ctx.request_repaint_after(
-                FOLDER_POLL_INTERVAL.saturating_sub(now.duration_since(self.last_folder_poll)),
-            );
-            return;
-        }
-        self.last_folder_poll = now;
-        ctx.request_repaint_after(FOLDER_POLL_INTERVAL);
 
-        if self.folder_changed_on_disk && !self.auto_reload_folder {
+        if let Some(root) = self.disk_root.clone() {
+            let now = Instant::now();
+            if now.duration_since(self.last_folder_poll) < poll_interval {
+                ctx.request_repaint_after(
+                    poll_interval.saturating_sub(now.duration_since(self.last_folder_poll)),
+                );
+                return;
+            }
+            self.last_folder_poll = now;
+            ctx.request_repaint_after(poll_interval);
+
+            let auto_reload = self.auto_reload_folder || (has_svg && self.live_watch);
+            if self.folder_changed_on_disk && !auto_reload {
+                return;
+            }
+            let current = snapshot_folder_design_files(&root);
+            if current != self.folder_snapshot {
+                if auto_reload {
+                    self.rebuild_current();
+                    if self.error.is_none() {
+                        if let Some(rep) = &self.svg_report {
+                            self.status = format!(
+                                "Live-reloaded folder · {} ({:.1} ms)",
+                                self.active_slot_badge(),
+                                rep.elapsed_ms
+                            );
+                        } else {
+                            self.status = "Auto-reloaded updated folder.".to_owned();
+                        }
+                    }
+                } else {
+                    self.folder_changed_on_disk = true;
+                }
+            }
             return;
         }
-        let current = snapshot_folder_json_files(&root);
-        if current != self.folder_snapshot {
-            if self.auto_reload_folder {
-                self.rebuild_current();
-                if self.error.is_none() {
-                    self.status = "Auto-reloaded updated folder.".to_owned();
+
+        if let Some(path) = self.input_path.clone() {
+            let now = Instant::now();
+            if now.duration_since(self.last_folder_poll) < poll_interval {
+                ctx.request_repaint_after(
+                    poll_interval.saturating_sub(now.duration_since(self.last_folder_poll)),
+                );
+                return;
+            }
+            self.last_folder_poll = now;
+            ctx.request_repaint_after(poll_interval);
+
+            let auto_reload = (is_svg_path(&path) && self.live_watch) || self.auto_reload_folder;
+            if self.source_changed_on_disk && !auto_reload {
+                return;
+            }
+            let current = snapshot_single_source_files(&path);
+            if current != self.source_snapshot {
+                if auto_reload {
+                    let prev_design = self.design.clone();
+                    self.source_snapshot = current;
+                    match self.rebuild_from_path(&path) {
+                        Ok(()) => {
+                            self.error = None;
+                            self.source_changed_on_disk = false;
+                            self.shv_texture_dirty = true;
+                            if let Some(rep) = &self.svg_report {
+                                let name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("design.svg");
+                                self.status = format!(
+                                    "Live-reloaded {name} · {} stitches ({:.1} ms)",
+                                    rep.design.stats().stitches,
+                                    rep.elapsed_ms
+                                );
+                            } else {
+                                self.status = "Auto-reloaded updated source file.".to_owned();
+                            }
+                        }
+                        Err(err) => {
+                            // Keep previous preview intact if Inkscape is mid-save or XML has a typo.
+                            self.error = Some(err.to_string());
+                            if self.design.is_none() {
+                                self.design = prev_design;
+                            }
+                        }
+                    }
+                } else {
+                    self.source_changed_on_disk = true;
                 }
-            } else {
-                self.folder_changed_on_disk = true;
             }
         }
     }
@@ -991,7 +1086,7 @@ impl Designer1App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let refresh_pressed = self.disk_root.is_some()
+        let refresh_pressed = (self.disk_root.is_some() || self.input_path.is_some())
             && ctx.input(|i| {
                 i.key_pressed(Key::F5) || (i.modifiers.command && i.key_pressed(Key::R))
             });
@@ -1141,6 +1236,15 @@ impl Designer1App {
             ui.separator();
 
             ui.menu_button("Open…", |ui| {
+                if ui.button("Open SVG Design…").clicked() {
+                    ui.close();
+                    self.pick_and_load_svg();
+                }
+                if ui.button("New Embroidery Text SVG…").clicked() {
+                    ui.close();
+                    self.create_starter_text_svg();
+                }
+                ui.separator();
                 if ui.button("Open Disk Folder…").clicked() {
                     ui.close();
                     self.pick_and_load_folder();
@@ -1207,7 +1311,13 @@ impl Designer1App {
                 }
             }
 
-            let reload_btn = if self.folder_changed_on_disk {
+            let any_changed = self.folder_changed_on_disk || self.source_changed_on_disk;
+            let reload_label = if self.disk_root.is_some() {
+                "Reload Folder"
+            } else {
+                "Reload"
+            };
+            let reload_btn = if any_changed {
                 egui::Button::new(
                     egui::RichText::new(format!("{} Reload • Changed", icons::ARROWS_CLOCKWISE))
                         .strong()
@@ -1215,11 +1325,11 @@ impl Designer1App {
                 )
                 .stroke(Stroke::new(1.0, theme.accent_fill))
             } else {
-                egui::Button::new("Reload Folder")
+                egui::Button::new(reload_label)
             };
             if ui
-                .add_enabled(self.disk_root.is_some(), reload_btn)
-                .on_hover_text("Reload JSON files in the current disk folder (F5 / Ctrl+R)")
+                .add_enabled(self.disk_root.is_some() || self.input_path.is_some(), reload_btn)
+                .on_hover_text("Reload the active SVG/JSON file or disk folder (F5 / Ctrl+R)")
                 .clicked()
             {
                 self.rebuild_current();
@@ -1251,9 +1361,18 @@ impl Designer1App {
                     }
                     ui.separator();
                     if ui
+                        .checkbox(&mut self.live_watch, "Live-watch SVG edits (350 ms)")
+                        .on_hover_text(
+                            "Automatically re-digitize when the active .svg or .d1.toml changes on disk",
+                        )
+                        .changed()
+                    {
+                        self.save_settings();
+                    }
+                    if ui
                         .checkbox(&mut self.auto_reload_folder, "Auto-reload changed folder")
                         .on_hover_text(
-                            "Automatically rebuild when JSON files in the open folder change",
+                            "Automatically rebuild when files in the open folder change",
                         )
                         .changed()
                     {
@@ -1364,8 +1483,16 @@ impl Designer1App {
             let file = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .unwrap_or("design.json");
-            return format!("{file} · JSON");
+                .unwrap_or("design");
+            return if is_svg_path(path) {
+                if self.live_watch {
+                    format!("{file} · SVG Live")
+                } else {
+                    format!("{file} · SVG")
+                }
+            } else {
+                format!("{file} · JSON")
+            };
         }
         if let Some(path) = &self.loaded_shv_path {
             let file = path
@@ -1452,10 +1579,11 @@ impl Designer1App {
                             ("J", "Toggle jump & trim stitch lines"),
                             ("H", "Cycle color mode (RGB / 4bpp / Heatmap)"),
                             ("F", "Fit design in canvas"),
-                            ("F5 / Ctrl+R", "Reload open disk folder"),
+                            ("F5 / Ctrl+R", "Reload active SVG or disk folder"),
                             ("Drag", "Pan stitch canvas"),
+                            ("Click (Stitcher)", "Select SVG element on canvas"),
                             ("Scroll", "Cursor-centered zoom"),
-                            ("Drop file", "Load .json, .shv, .img, or disk folder"),
+                            ("Drop file", "Load .svg, .json, .shv, .img, or folder"),
                         ];
                         for (key, desc) in rows {
                             ui.monospace(key);
@@ -1468,8 +1596,13 @@ impl Designer1App {
 
     fn show_inspector(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, theme: &StudioTheme) {
         let gotek_tab_label = format!("Gotek {:03}", self.gotek_slot);
+        let stitcher_tab_label = match &self.svg_report {
+            Some(rep) => format!("Stitcher ({})", rep.elements.len()),
+            None => "Stitcher".to_owned(),
+        };
         let tabs = [
             (InspectorTab::Design, "Design".to_owned()),
+            (InspectorTab::Stitcher, stitcher_tab_label),
             (InspectorTab::Gotek, gotek_tab_label),
         ];
         segmented_control(ui, theme, "inspector_tabs", &mut self.inspector_tab, &tabs);
@@ -1479,6 +1612,7 @@ impl Designer1App {
             .auto_shrink([false, false])
             .show(ui, |ui| match self.inspector_tab {
                 InspectorTab::Design => self.show_design_tab(ui, ctx, theme),
+                InspectorTab::Stitcher => self.show_stitcher_tab(ui, theme),
                 InspectorTab::Gotek => self.show_gotek_tab(ui, theme),
             });
     }
@@ -1490,12 +1624,15 @@ impl Designer1App {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "Open an Ink/Stitch JSON, an SHV file, or a disk folder — or inspect Gotek slots in the Gotek tab.",
+                        "Open an SVG design, Ink/Stitch JSON, SHV file, or a disk folder — or inspect Gotek slots in the Gotek tab.",
                     )
                     .weak(),
                 );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open SVG…").clicked() {
+                        self.pick_and_load_svg();
+                    }
                     if ui.button("Open Folder…").clicked() {
                         self.pick_and_load_folder();
                     }
@@ -2447,6 +2584,957 @@ impl Designer1App {
             });
     }
 
+    fn active_svg_path(&self) -> Option<PathBuf> {
+        if let Some(idx) = self.selected_disk_index
+            && let Some(item) = self.disk_designs.get(idx)
+            && is_svg_path(&item.source)
+        {
+            return Some(item.source.clone());
+        }
+        self.input_path.clone().filter(|p| is_svg_path(p))
+    }
+
+    fn apply_svg_recipe_edit(&mut self, mut next_recipe: SvgStitchRecipe) {
+        let Some(svg_path) = self.active_svg_path() else {
+            return;
+        };
+        next_recipe.prune_empty_overrides();
+        if let Err(err) = save_sidecar_recipe(&svg_path, &next_recipe) {
+            self.error = Some(format!("{err:#}"));
+            return;
+        }
+        let prev_overrides: Vec<Option<u8>> = self
+            .design
+            .as_ref()
+            .map(|d| {
+                d.threads
+                    .iter()
+                    .map(|t| t.has_shv_override().then(|| t.shv_color().index))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut report = match compile_svg_file(&svg_path, &self.load_options(), Some(&next_recipe))
+        {
+            Ok(rep) => rep,
+            Err(err) => {
+                self.error = Some(format!("{err:#}"));
+                return;
+            }
+        };
+
+        for (thread, maybe_override) in report
+            .design
+            .threads
+            .iter_mut()
+            .zip(prev_overrides.into_iter())
+        {
+            if let Some(shv_idx) = maybe_override
+                && let Some(updated) = thread.with_shv_override(shv_idx)
+            {
+                *thread = updated;
+            }
+        }
+        if !self.name_override.trim().is_empty() {
+            report.design.name = self.name_override.trim().to_owned();
+        }
+
+        let saved_visible = self.visible_stitches;
+        let was_end = saved_visible >= self.stitch_steps.len();
+
+        if let Err(err) = self.rebuild_from_design(report.design.clone()) {
+            self.error = Some(format!("{err:#}"));
+            return;
+        }
+        if !was_end {
+            self.set_visible_stitches_manual(saved_visible.min(self.stitch_steps.len()));
+        }
+
+        if let Some(idx) = self.selected_disk_index
+            && let Some(item) = self.disk_designs.get_mut(idx)
+        {
+            item.design = report.design.clone();
+            self.mhv_texture_dirty = true;
+        }
+        if let Some(root) = &self.disk_root {
+            self.folder_snapshot = snapshot_folder_design_files(root);
+            self.folder_changed_on_disk = false;
+        } else if let Some(path) = &self.input_path {
+            self.source_snapshot = snapshot_single_source_files(path);
+            self.source_changed_on_disk = false;
+        }
+        self.last_folder_poll = Instant::now();
+        self.shv_texture_dirty = true;
+        self.error = None;
+        self.status = format!(
+            "Updated {} · {} stitches ({:.1} ms)",
+            svg_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("SVG"),
+            report.design.stats().stitches,
+            report.elapsed_ms
+        );
+        if let Some(sel) = &self.selected_svg_element
+            && !report.elements.iter().any(|e| &e.id == sel)
+        {
+            self.selected_svg_element = report.elements.first().map(|e| e.id.clone());
+        }
+        self.svg_report = Some(report);
+    }
+
+    fn scrub_to_svg_element(&mut self, el: &SvgElementSummary) {
+        let Some((_, end_drawn)) = el.stitch_range else {
+            return;
+        };
+        let mut drawn_seen = 0usize;
+        let mut target_step = self.stitch_steps.len();
+        for (idx, step) in self.stitch_steps.iter().enumerate() {
+            if step.kind == ShvStepKind::Stitch {
+                drawn_seen += 1;
+                if drawn_seen >= end_drawn {
+                    target_step = idx + 1;
+                    break;
+                }
+            }
+        }
+        self.set_visible_stitches_manual(target_step);
+    }
+
+    fn add_standalone_lettering_block(&mut self) {
+        let Some(rep) = &self.svg_report else {
+            return;
+        };
+        let mut next_recipe = rep.recipe.clone();
+        let mut idx = next_recipe.extra_lettering.len() + 1;
+        let new_id = loop {
+            let candidate = format!("studio_text_{idx}");
+            let exists = next_recipe
+                .extra_lettering
+                .iter()
+                .any(|t| t.id == candidate)
+                || rep.elements.iter().any(|e| e.id == candidate);
+            if !exists {
+                break candidate;
+            }
+            idx += 1;
+        };
+        let y_offset = if next_recipe.extra_lettering.is_empty() {
+            -25.0
+        } else {
+            -25.0 - 14.0 * (next_recipe.extra_lettering.len() as f64)
+        };
+        next_recipe.extra_lettering.push(StandaloneLettering {
+            id: new_id.clone(),
+            text: "DESIGNER 1".to_owned(),
+            y_mm: y_offset.clamp(-65.0, 65.0),
+            ..Default::default()
+        });
+        self.selected_svg_element = Some(new_id);
+        self.apply_svg_recipe_edit(next_recipe);
+    }
+
+    fn show_stitcher_tab(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
+        let Some(svg_path) = self.active_svg_path() else {
+            card_frame(theme).show(ui, |ui| {
+                ui.strong("Native SVG Stitcher");
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Open any Inkscape .svg file to digitize Tatami fills, Satin columns, Running/Bean outlines, and pre-digitized embroidery lettering directly in Rust — with 350 ms live hot-reload.",
+                    )
+                    .weak(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open SVG Design…").clicked() {
+                        self.pick_and_load_svg();
+                    }
+                    if ui.button("New Embroidery Text SVG…").clicked() {
+                        self.create_starter_text_svg();
+                    }
+                });
+            });
+            return;
+        };
+
+        let Some(report) = self.svg_report.clone() else {
+            card_frame(theme).show(ui, |ui| {
+                ui.strong("SVG Stitcher");
+                ui.label(egui::RichText::new("Compile the active SVG to edit stitch recipes.").weak());
+                if ui.button("Compile Active SVG").clicked() {
+                    self.rebuild_current();
+                }
+            });
+            return;
+        };
+
+        if let Some(edited) = self.show_stitcher_live_card(ui, theme, &svg_path, &report) {
+            self.apply_svg_recipe_edit(edited);
+            return;
+        }
+        ui.add_space(6.0);
+        self.show_stitcher_elements_card(ui, theme, &report);
+        ui.add_space(6.0);
+        self.show_stitcher_params_card(ui, theme, &report);
+    }
+
+    fn show_stitcher_live_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &StudioTheme,
+        svg_path: &Path,
+        report: &SvgCompileReport,
+    ) -> Option<SvgStitchRecipe> {
+        let mut next_recipe = report.recipe.clone();
+        let mut recipe_changed = false;
+
+        card_frame(theme).show(ui, |ui| {
+            let file_name = svg_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("design.svg");
+            ui.horizontal(|ui| {
+                ui.strong(file_name);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    accent_badge_frame(theme).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{:.1} ms", report.elapsed_ms))
+                                .monospace()
+                                .small()
+                                .color(theme.accent_text),
+                        );
+                    });
+                });
+            });
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} element(s) · {} stitches · sidecar: {}",
+                    report.elements.len(),
+                    report.design.stats().stitches,
+                    sidecar_recipe_path(svg_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("design.d1.toml"),
+                ))
+                .monospace()
+                .small()
+                .weak(),
+            );
+            ui.add_space(4.0);
+
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(&mut self.live_watch, "Live Watch")
+                    .on_hover_text("Auto-recompile within 350 ms when Inkscape saves the SVG")
+                    .changed()
+                {
+                    self.save_settings();
+                }
+                if ui.small_button("Reload").clicked() {
+                    self.rebuild_current();
+                }
+                if ui
+                    .small_button("Edit in Inkscape")
+                    .on_hover_text("Launch Inkscape on this SVG file")
+                    .clicked()
+                {
+                    if let Err(err) = std::process::Command::new("inkscape").arg(svg_path).spawn() {
+                        self.error = Some(format!("Failed to launch Inkscape: {err}"));
+                    } else {
+                        self.status = format!("Launched Inkscape for {file_name}");
+                    }
+                }
+                if !report.recipe.is_default()
+                    && ui
+                        .small_button("Reset Recipe")
+                        .on_hover_text("Reset all .d1.toml stitch overrides back to auto defaults")
+                        .clicked()
+                {
+                    next_recipe = SvgStitchRecipe::default();
+                    recipe_changed = true;
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(&mut next_recipe.color_sort, "Color Sort")
+                    .on_hover_text("Group matching SHV thread colors to minimize thread changes")
+                    .changed()
+                {
+                    recipe_changed = true;
+                }
+                if ui
+                    .checkbox(&mut next_recipe.tie_off_locks, "Tie-Off Locks")
+                    .on_hover_text("Emit small hidden lock stitches at trims and color changes")
+                    .changed()
+                {
+                    recipe_changed = true;
+                }
+                if ui
+                    .checkbox(&mut next_recipe.underpath_routing, "Underpath Route")
+                    .on_hover_text("Hide travel stitches underneath unsewn tatami fills and touching satin columns")
+                    .changed()
+                {
+                    recipe_changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Trim Dist");
+                if ui
+                    .add(
+                        egui::Slider::new(&mut next_recipe.trim_distance_mm, 0.5..=15.0)
+                            .suffix(" mm")
+                            .fixed_decimals(1),
+                    )
+                    .changed()
+                {
+                    recipe_changed = true;
+                }
+            });
+
+            if !report.warnings.is_empty() {
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(format!(
+                        "{} Warnings ({})",
+                        icons::WARNING,
+                        report.warnings.len()
+                    ))
+                    .color(theme.warn_fg),
+                )
+                .id_salt("svg_warnings_disclosure")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for w in &report.warnings {
+                        ui.label(egui::RichText::new(format!("• {w}")).small().weak());
+                    }
+                });
+            }
+        });
+
+        recipe_changed.then_some(next_recipe)
+    }
+
+    fn show_stitcher_elements_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &StudioTheme,
+        report: &SvgCompileReport,
+    ) {
+        self.hovered_svg_element = None;
+        let mut scrub_target: Option<SvgElementSummary> = None;
+        let mut add_text_clicked = false;
+
+        card_frame(theme).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("SVG Elements (Sewing Order)");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(format!("{} Add Text", icons::PLUS))
+                        .on_hover_text("Add a satin or micro embroidery text block in .d1.toml")
+                        .clicked()
+                    {
+                        add_text_clicked = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("svg_elements_list")
+                .max_height(210.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for el in &report.elements {
+                        let is_selected =
+                            self.selected_svg_element.as_deref() == Some(el.id.as_str());
+                        let swatch = crate::color::Rgb::parse(&el.color_hex)
+                            .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+                            .unwrap_or(Color32::GRAY);
+                        let raw_name = el.label.as_deref().unwrap_or(&el.id);
+                        let short_name = truncate_ui_label(raw_name, 20);
+
+                        let row_resp = ui
+                            .horizontal(|ui| {
+                                paint_color_dot(
+                                    ui,
+                                    swatch,
+                                    Stroke::new(1.0, ui.visuals().weak_text_color()),
+                                );
+                                let sel_resp = ui.selectable_label(is_selected, short_name);
+                                if sel_resp.clicked() {
+                                    self.selected_svg_element = Some(el.id.clone());
+                                }
+                                if sel_resp.hovered() {
+                                    self.hovered_svg_element = Some(el.id.clone());
+                                }
+                                sel_resp.on_hover_text(format!(
+                                    "#{} <{}> · {} · {} stitches",
+                                    el.id,
+                                    el.tag,
+                                    el.effective_kind.label(),
+                                    el.stitch_count
+                                ));
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if el.stitch_range.is_some()
+                                            && ui
+                                                .small_button(icons::CROSSHAIR)
+                                                .on_hover_text("Scrub stitch view to this element")
+                                                .clicked()
+                                        {
+                                            scrub_target = Some(el.clone());
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {}",
+                                                el.effective_kind.short_label(),
+                                                el.stitch_count
+                                            ))
+                                            .monospace()
+                                            .small()
+                                            .weak(),
+                                        );
+                                    },
+                                );
+                            })
+                            .response;
+                        if row_resp.hovered() && self.hovered_svg_element.is_none() {
+                            self.hovered_svg_element = Some(el.id.clone());
+                        }
+                    }
+                });
+        });
+
+        if let Some(el) = scrub_target {
+            self.selected_svg_element = Some(el.id.clone());
+            self.scrub_to_svg_element(&el);
+        }
+        if add_text_clicked {
+            self.add_standalone_lettering_block();
+        }
+    }
+
+    fn show_stitcher_params_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &StudioTheme,
+        report: &SvgCompileReport,
+    ) {
+        let Some(selected_id) = self.selected_svg_element.clone() else {
+            return;
+        };
+        let Some(el) = report.elements.iter().find(|e| e.id == selected_id) else {
+            return;
+        };
+
+        let mut next_recipe = report.recipe.clone();
+        let mut changed = false;
+        let mut delete_standalone = false;
+
+        card_frame(theme).show(ui, |ui| {
+            let title = el.label.as_deref().unwrap_or(&el.id);
+            ui.horizontal(|ui| {
+                ui.strong(truncate_ui_label(title, 26));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("<{}>", el.tag))
+                            .monospace()
+                            .small()
+                            .weak(),
+                    );
+                });
+            });
+            ui.label(
+                egui::RichText::new(format!(
+                    "#{} · auto: {}",
+                    truncate_ui_label(&el.id, 30),
+                    el.detected_kind.label()
+                ))
+                .monospace()
+                .small()
+                .weak(),
+            );
+            ui.add_space(4.0);
+
+            if self.stitcher_color_draft.0 != el.id {
+                self.stitcher_color_draft = (el.id.clone(), el.color_hex.clone());
+            }
+
+            let standalone_idx = next_recipe
+                .extra_lettering
+                .iter()
+                .position(|s| s.id == el.id);
+
+            let ov = next_recipe.elements.entry(el.id.clone()).or_default();
+            let mut mode_choice = ov.kind.unwrap_or(StitchKindChoice::Auto);
+            ui.horizontal(|ui| {
+                ui.label("Stitch Mode");
+                egui::ComboBox::from_id_salt("stitcher_mode_combo")
+                    .selected_text(mode_choice.label())
+                    .show_ui(ui, |ui| {
+                        for opt in StitchKindChoice::ALL {
+                            if ui.selectable_value(&mut mode_choice, opt, opt.label()).changed() {
+                                ov.kind = (mode_choice != StitchKindChoice::Auto).then_some(mode_choice);
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+
+            // Thread color hex editor
+            ui.horizontal(|ui| {
+                ui.label("Color");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.stitcher_color_draft.1)
+                        .desired_width(82.0)
+                        .hint_text("#rrggbb"),
+                );
+                if resp.changed()
+                    && let Some(parsed) = crate::color::Rgb::parse(&self.stitcher_color_draft.1)
+                {
+                    let hex = parsed.to_hex();
+                    if let Some(s_idx) = standalone_idx {
+                        next_recipe.extra_lettering[s_idx].color = hex;
+                    } else {
+                        ov.color = Some(hex);
+                    }
+                    changed = true;
+                }
+                if ov.color.is_some() && ui.small_button("Reset").clicked() {
+                    ov.color = None;
+                    self.stitcher_color_draft.0.clear();
+                    changed = true;
+                }
+            });
+
+            let eff = if mode_choice == StitchKindChoice::Auto {
+                el.detected_kind
+            } else {
+                mode_choice
+            };
+
+            ui.add_space(4.0);
+            match eff {
+                StitchKindChoice::Tatami => {
+                    let mut angle = ov.angle_deg.unwrap_or(0.0);
+                    let mut spacing = ov.row_spacing_mm.unwrap_or(0.38);
+                    let mut stitch_len = ov.stitch_length_mm.unwrap_or(3.2);
+                    let mut pull = ov.pull_compensation_mm.unwrap_or(0.10);
+                    let mut underlay = ov.underlay.unwrap_or(UnderlayMode::Auto);
+
+                    ui.horizontal(|ui| {
+                        ui.label("Fill Angle");
+                        if ui
+                            .add(egui::Slider::new(&mut angle, 0.0..=180.0).suffix("°"))
+                            .changed()
+                        {
+                            ov.angle_deg = Some(angle);
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Row Spacing");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut spacing, 0.20..=1.50)
+                                    .suffix(" mm")
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            ov.row_spacing_mm = Some(spacing);
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Stitch Length");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut stitch_len, 1.2..=6.5)
+                                    .suffix(" mm")
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            ov.stitch_length_mm = Some(stitch_len);
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Pull Comp");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pull, 0.0..=0.60)
+                                    .suffix(" mm")
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            ov.pull_compensation_mm = Some(pull);
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Underlay");
+                        egui::ComboBox::from_id_salt("tatami_underlay_combo")
+                            .selected_text(underlay.label())
+                            .show_ui(ui, |ui| {
+                                for u in UnderlayMode::ALL {
+                                    if ui.selectable_value(&mut underlay, u, u.label()).changed() {
+                                        ov.underlay = (underlay != UnderlayMode::Auto).then_some(underlay);
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                }
+                StitchKindChoice::SatinColumn | StitchKindChoice::SatinLine => {
+                    let mut spacing = ov.row_spacing_mm.unwrap_or(0.40);
+                    let mut pull = ov.pull_compensation_mm.unwrap_or(0.15);
+                    let mut max_split = ov.max_stitch_length_mm.unwrap_or(7.0);
+                    let mut line_w = ov.satin_width_mm.unwrap_or(2.2);
+                    let mut underlay = ov.underlay.unwrap_or(UnderlayMode::Auto);
+                    let mut rev = ov.reverse_rails.unwrap_or(RailReverseMode::Auto);
+
+                    if eff == StitchKindChoice::SatinLine {
+                        ui.horizontal(|ui| {
+                            ui.label("Column Width");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut line_w, 0.8..=10.0)
+                                        .suffix(" mm")
+                                        .fixed_decimals(1),
+                                )
+                                .changed()
+                            {
+                                ov.satin_width_mm = Some(line_w);
+                                changed = true;
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Zigzag Spacing");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut spacing, 0.20..=1.20)
+                                    .suffix(" mm")
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            ov.row_spacing_mm = Some(spacing);
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Pull Comp");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pull, 0.0..=0.60)
+                                    .suffix(" mm")
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            ov.pull_compensation_mm = Some(pull);
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Split Above");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut max_split, 3.5..=11.0)
+                                    .suffix(" mm")
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            ov.max_stitch_length_mm = Some(max_split);
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Underlay");
+                        egui::ComboBox::from_id_salt("satin_underlay_combo")
+                            .selected_text(underlay.label())
+                            .show_ui(ui, |ui| {
+                                for u in UnderlayMode::ALL {
+                                    if ui.selectable_value(&mut underlay, u, u.label()).changed() {
+                                        ov.underlay = (underlay != UnderlayMode::Auto).then_some(underlay);
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    if eff == StitchKindChoice::SatinColumn {
+                        ui.horizontal(|ui| {
+                            ui.label("Rails");
+                            egui::ComboBox::from_id_salt("satin_rev_combo")
+                                .selected_text(rev.label())
+                                .show_ui(ui, |ui| {
+                                    for r in RailReverseMode::ALL {
+                                        if ui.selectable_value(&mut rev, r, r.label()).changed() {
+                                            ov.reverse_rails =
+                                                (rev != RailReverseMode::Auto).then_some(rev);
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                }
+                StitchKindChoice::Running | StitchKindChoice::Bean => {
+                    let mut stitch_len = ov.stitch_length_mm.unwrap_or(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Stitch Length");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut stitch_len, 0.6..=5.0)
+                                    .suffix(" mm")
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            ov.stitch_length_mm = Some(stitch_len);
+                            changed = true;
+                        }
+                    });
+                    if eff == StitchKindChoice::Bean {
+                        let mut passes = ov.bean_passes.unwrap_or(3) as u32;
+                        ui.horizontal(|ui| {
+                            ui.label("Bean Passes");
+                            if ui.add(egui::Slider::new(&mut passes, 2..=7)).changed() {
+                                ov.bean_passes = Some(passes as u8);
+                                changed = true;
+                            }
+                        });
+                    }
+                }
+                StitchKindChoice::Lettering => {
+                    let mut font = ov
+                        .font
+                        .or_else(|| {
+                            standalone_idx.map(|i| next_recipe.extra_lettering[i].font)
+                        })
+                        .unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label("Font");
+                        egui::ComboBox::from_id_salt("letter_font_combo")
+                            .selected_text(font.label())
+                            .show_ui(ui, |ui| {
+                                for f in EmbroideryFontId::ALL {
+                                    if ui.selectable_value(&mut font, f, f.label()).changed() {
+                                        if let Some(s_idx) = standalone_idx {
+                                            next_recipe.extra_lettering[s_idx].font = font;
+                                        } else {
+                                            ov.font = Some(font);
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    let mut text_buf = if let Some(s_idx) = standalone_idx {
+                        next_recipe.extra_lettering[s_idx].text.clone()
+                    } else {
+                        ov.text_override.clone().unwrap_or_else(|| {
+                            el.label
+                                .as_deref()
+                                .and_then(|l| l.strip_prefix("Text: "))
+                                .unwrap_or("")
+                                .to_owned()
+                        })
+                    };
+                    ui.label("Text");
+                    if ui
+                        .add(
+                            egui::TextEdit::multiline(&mut text_buf)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        if let Some(s_idx) = standalone_idx {
+                            next_recipe.extra_lettering[s_idx].text = text_buf;
+                        } else {
+                            ov.text_override = Some(text_buf);
+                        }
+                        changed = true;
+                    }
+
+                    let mut cap_h = ov
+                        .cap_height_mm
+                        .or_else(|| {
+                            standalone_idx.map(|i| next_recipe.extra_lettering[i].cap_height_mm)
+                        })
+                        .unwrap_or(12.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Cap Height");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cap_h, 3.0..=50.0)
+                                    .suffix(" mm")
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            if let Some(s_idx) = standalone_idx {
+                                next_recipe.extra_lettering[s_idx].cap_height_mm = cap_h;
+                            } else {
+                                ov.cap_height_mm = Some(cap_h);
+                            }
+                            changed = true;
+                        }
+                    });
+
+                    let mut spacing_pct = ov
+                        .letter_spacing_pct
+                        .or_else(|| {
+                            standalone_idx
+                                .map(|i| next_recipe.extra_lettering[i].letter_spacing_pct)
+                        })
+                        .unwrap_or(100.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Tracking");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut spacing_pct, 60.0..=180.0)
+                                    .suffix("%")
+                                    .fixed_decimals(0),
+                            )
+                            .changed()
+                        {
+                            if let Some(s_idx) = standalone_idx {
+                                next_recipe.extra_lettering[s_idx].letter_spacing_pct =
+                                    spacing_pct;
+                            } else {
+                                ov.letter_spacing_pct = Some(spacing_pct);
+                            }
+                            changed = true;
+                        }
+                    });
+
+                    let mut arch_deg = ov
+                        .arch_deg
+                        .or_else(|| {
+                            standalone_idx.map(|i| next_recipe.extra_lettering[i].arch_deg)
+                        })
+                        .unwrap_or(0.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Arch Bend");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut arch_deg, -180.0..=180.0)
+                                    .suffix("°")
+                                    .fixed_decimals(0),
+                            )
+                            .changed()
+                        {
+                            if let Some(s_idx) = standalone_idx {
+                                next_recipe.extra_lettering[s_idx].arch_deg = arch_deg;
+                            } else {
+                                ov.arch_deg = Some(arch_deg);
+                            }
+                            changed = true;
+                        }
+                    });
+
+                    let mut trim_mode = ov
+                        .letter_trim
+                        .or_else(|| {
+                            standalone_idx.map(|i| next_recipe.extra_lettering[i].letter_trim)
+                        })
+                        .unwrap_or(LetterTrimMode::Auto);
+                    ui.horizontal(|ui| {
+                        ui.label("Letter Trims");
+                        egui::ComboBox::from_id_salt("letter_trim_combo")
+                            .selected_text(trim_mode.label())
+                            .show_ui(ui, |ui| {
+                                for m in LetterTrimMode::ALL {
+                                    if ui.selectable_value(&mut trim_mode, m, m.label()).changed() {
+                                        if let Some(s_idx) = standalone_idx {
+                                            next_recipe.extra_lettering[s_idx].letter_trim =
+                                                trim_mode;
+                                        } else {
+                                            ov.letter_trim = Some(trim_mode);
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    if let Some(s_idx) = standalone_idx {
+                        let mut x_mm = next_recipe.extra_lettering[s_idx].x_mm;
+                        let mut y_mm = next_recipe.extra_lettering[s_idx].y_mm;
+                        ui.horizontal(|ui| {
+                            ui.label("Position X");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut x_mm, -70.0..=70.0)
+                                        .suffix(" mm")
+                                        .fixed_decimals(1),
+                                )
+                                .changed()
+                            {
+                                next_recipe.extra_lettering[s_idx].x_mm = x_mm;
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Position Y");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut y_mm, -70.0..=70.0)
+                                        .suffix(" mm")
+                                        .fixed_decimals(1),
+                                )
+                                .changed()
+                            {
+                                next_recipe.extra_lettering[s_idx].y_mm = y_mm;
+                                changed = true;
+                            }
+                        });
+                        if ui
+                            .button(
+                                egui::RichText::new(format!(
+                                    "{} Delete Text Block",
+                                    icons::TRASH
+                                ))
+                                .color(theme.error_fg),
+                            )
+                            .clicked()
+                        {
+                            delete_standalone = true;
+                        }
+                    }
+                }
+                StitchKindChoice::Ignore | StitchKindChoice::Auto => {
+                    ui.label(
+                        egui::RichText::new("Element is excluded from stitch generation.")
+                            .small()
+                            .weak(),
+                    );
+                }
+            }
+        });
+
+        if delete_standalone {
+            next_recipe.extra_lettering.retain(|s| s.id != selected_id);
+            next_recipe.elements.remove(&selected_id);
+            self.selected_svg_element = None;
+            self.apply_svg_recipe_edit(next_recipe);
+        } else if changed {
+            self.apply_svg_recipe_edit(next_recipe);
+        }
+    }
+
     fn show_gotek_tab(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
         if let Some(warning) = &self.gotek_discovery_warning {
             ui.colored_label(theme.warn_fg, warning);
@@ -2868,6 +3956,11 @@ impl Designer1App {
             let estimated_seconds = design.stitch_metrics().total_seconds;
             let slot_tag = self.active_slot_badge();
             let show_scrubber = true;
+            let svg_elements = self
+                .svg_report
+                .as_ref()
+                .map(|r| r.elements.as_slice())
+                .unwrap_or(&[]);
             let canvas_state = CanvasViewParams {
                 theme,
                 slot_tag: &slot_tag,
@@ -2880,6 +3973,11 @@ impl Designer1App {
                 solo_thread: self.solo_thread,
                 thread_indices: &self.canvas_thread_indices,
                 show_scrubber,
+                svg_elements,
+                selected_svg_element: self.selected_svg_element.as_deref(),
+                hovered_svg_element: self.hovered_svg_element.as_deref(),
+                allow_svg_element_pick: self.svg_report.is_some()
+                    && self.inspector_tab == InspectorTab::Stitcher,
             };
             let mut action = CanvasAction::default();
             let prev_backdrop = self.canvas_backdrop;
@@ -2901,6 +3999,9 @@ impl Designer1App {
                 &mut action,
             );
             self.canvas_hover_mm = action.hover_mm;
+            if let Some(clicked_id) = action.clicked_svg_element {
+                self.selected_svg_element = Some(clicked_id);
+            }
             if self.canvas_backdrop != prev_backdrop {
                 self.save_settings();
             }
@@ -2935,20 +4036,26 @@ impl Designer1App {
                                     icon_text(icons::SPARKLE, 26.0).color(theme.accent_text),
                                 );
                                 ui.add_space(6.0);
-                                ui.heading("Drop .json, .shv, or a disk folder here");
+                                ui.heading("Drop .svg, .json, .shv, or a disk folder here");
                                 ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Load an Ink/Stitch JSON design, inspect an SHV file, open a 3×2 disk folder, or browse Gotek slots in the right panel.",
+                                        "Digitize an Inkscape SVG directly, load Ink/Stitch JSON or SHV, open a 3×2 disk folder, or browse Gotek slots.",
                                     )
                                     .weak(),
                                 );
                                 ui.add_space(12.0);
                                 ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Open SVG…").clicked() {
+                                        self.pick_and_load_svg();
+                                    }
+                                    if ui.button("New Text SVG…").clicked() {
+                                        self.create_starter_text_svg();
+                                    }
                                     if ui.button("Open Disk Folder…").clicked() {
                                         self.pick_and_load_folder();
                                     }
-                                    if ui.button("Open JSON / SHV…").clicked() {
+                                    if ui.button("Open Any File…").clicked() {
                                         self.pick_and_load_design_file();
                                     }
                                     if ui
@@ -2997,13 +4104,19 @@ impl Designer1App {
         if self.loaded_shv_path.is_some() {
             return "SHV".to_owned();
         }
+        if self.input_path.as_deref().is_some_and(is_svg_path) {
+            return "SVG".to_owned();
+        }
         "JSON".to_owned()
     }
 
     fn pick_and_load_design_file(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .set_directory(&self.last_open_dir)
-            .add_filter("Designer 1 Designs", &["json", "shv", "SHV"])
+            .add_filter(
+                "Designer 1 Designs",
+                &["svg", "SVG", "json", "shv", "SHV"],
+            )
             .pick_file()
         {
             let is_shv = path
@@ -3013,8 +4126,50 @@ impl Designer1App {
             if is_shv {
                 self.load_shv_file(path);
             } else {
-                self.load_json_file(path);
+                self.load_source_file(path);
             }
+        }
+    }
+
+    fn pick_and_load_svg(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_directory(&self.last_open_dir)
+            .add_filter("Inkscape / SVG", &["svg", "SVG"])
+            .pick_file()
+        {
+            self.load_source_file(path);
+        }
+    }
+
+    fn create_starter_text_svg(&mut self) {
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_directory(&self.last_open_dir)
+            .add_filter("SVG Design", &["svg"])
+            .set_file_name("lettering.svg")
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("svg");
+        }
+        self.create_starter_text_svg_at(path);
+    }
+
+    fn create_starter_text_svg_at(&mut self, path: PathBuf) {
+        let starter_svg = r##"<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">
+  <text id="title_1" x="50" y="54" font-size="16" text-anchor="middle" fill="#0e5fbb">DESIGNER 1</text>
+</svg>
+"##;
+        if let Err(err) = fs::write(&path, starter_svg) {
+            self.error = Some(format!("Failed to write {}: {err}", path.display()));
+            return;
+        }
+        self.load_source_file(path);
+        if self.svg_report.is_some() {
+            self.selected_svg_element = Some("title_1".to_owned());
+            self.inspector_tab = InspectorTab::Stitcher;
         }
     }
 
@@ -3024,7 +4179,7 @@ impl Designer1App {
             .add_filter("Ink/Stitch JSON", &["json"])
             .pick_file()
         {
-            self.load_json_file(path);
+            self.load_source_file(path);
         }
     }
 
@@ -3038,17 +4193,23 @@ impl Designer1App {
         }
     }
 
-    fn load_json_file(&mut self, path: PathBuf) {
+    fn load_source_file(&mut self, path: PathBuf) {
         self.remember_open_dir(path.parent().unwrap_or(&path));
         self.stashed_folder = None;
         self.gotek_preview_source = None;
         self.folder_snapshot.clear();
         self.folder_changed_on_disk = false;
+        self.source_changed_on_disk = false;
         self.input_path = Some(path.clone());
+        self.source_snapshot = snapshot_single_source_files(&path);
+        self.last_folder_poll = Instant::now();
         self.loaded_shv_path = None;
         self.disk_root = None;
         self.disk_designs.clear();
         self.selected_disk_index = None;
+        self.svg_report = None;
+        self.selected_svg_element = None;
+        self.hovered_svg_element = None;
         self.name_override.clear();
         self.solo_thread = None;
         self.stitch_scrub_pct = 100.0;
@@ -3086,6 +4247,11 @@ impl Designer1App {
                     [report.preview_offset..report.preview_offset + report.preview_length]
                     .to_vec();
                 self.input_path = None;
+                self.source_snapshot.clear();
+                self.source_changed_on_disk = false;
+                self.svg_report = None;
+                self.selected_svg_element = None;
+                self.hovered_svg_element = None;
                 self.loaded_shv_path = Some(path.clone());
                 self.disk_root = None;
                 self.disk_designs.clear();
@@ -3157,6 +4323,11 @@ impl Designer1App {
         let preview =
             bytes[report.preview_offset..report.preview_offset + report.preview_length].to_vec();
         self.input_path = None;
+        self.source_snapshot.clear();
+        self.source_changed_on_disk = false;
+        self.svg_report = None;
+        self.selected_svg_element = None;
+        self.hovered_svg_element = None;
         self.loaded_shv_path = None;
         self.disk_root = None;
         self.disk_designs.clear();
@@ -3193,6 +4364,11 @@ impl Designer1App {
         };
         self.gotek_preview_source = None;
         self.input_path = None;
+        self.source_snapshot.clear();
+        self.source_changed_on_disk = false;
+        self.svg_report = None;
+        self.selected_svg_element = None;
+        self.hovered_svg_element = None;
         self.loaded_shv_path = None;
         self.disk_root = Some(stashed.disk_root);
         self.disk_designs = stashed.disk_designs;
@@ -3273,6 +4449,11 @@ impl Designer1App {
         self.gotek_preview_source = None;
         self.folder_snapshot.clear();
         self.folder_changed_on_disk = false;
+        self.source_snapshot.clear();
+        self.source_changed_on_disk = false;
+        self.svg_report = None;
+        self.selected_svg_element = None;
+        self.hovered_svg_element = None;
         self.input_path = None;
         self.loaded_shv_path = None;
         self.disk_root = None;
@@ -3343,7 +4524,7 @@ impl Designer1App {
             match load_disk_designs(&root, &self.disk_options()) {
                 Ok(reloaded) => {
                     self.disk_designs = merge_reloaded_disk_designs(reloaded, &previous_items);
-                    self.folder_snapshot = snapshot_folder_json_files(&root);
+                    self.folder_snapshot = snapshot_folder_design_files(&root);
                     self.folder_changed_on_disk = false;
                     self.last_folder_poll = Instant::now();
                     self.mhv_texture_dirty = true;
@@ -3369,8 +4550,19 @@ impl Designer1App {
         if let Some(path) = self.input_path.clone() {
             match self.rebuild_from_path(&path) {
                 Ok(()) => {
+                    self.source_snapshot = snapshot_single_source_files(&path);
+                    self.source_changed_on_disk = false;
                     self.shv_texture_dirty = true;
-                    self.status = "Loaded and validated generated SHV bytes.".to_owned();
+                    self.status = if let Some(rep) = &self.svg_report {
+                        format!(
+                            "Compiled {} · {} stitches ({:.1} ms)",
+                            rep.design.name,
+                            rep.design.stats().stitches,
+                            rep.elapsed_ms
+                        )
+                    } else {
+                        "Loaded and validated generated SHV bytes.".to_owned()
+                    };
                 }
                 Err(err) => {
                     self.error = Some(err.to_string());
@@ -3550,8 +4742,13 @@ impl Designer1App {
                 self.remember_open_dir(&path);
                 self.stashed_folder = None;
                 self.gotek_preview_source = None;
-                self.folder_snapshot = snapshot_folder_json_files(&path);
+                self.folder_snapshot = snapshot_folder_design_files(&path);
                 self.folder_changed_on_disk = false;
+                self.source_snapshot.clear();
+                self.source_changed_on_disk = false;
+                self.svg_report = None;
+                self.selected_svg_element = None;
+                self.hovered_svg_element = None;
                 self.last_folder_poll = Instant::now();
                 self.input_path = None;
                 self.loaded_shv_path = None;
@@ -3588,7 +4785,7 @@ impl Designer1App {
 
     fn select_disk_design(&mut self, idx: usize) {
         self.error = None;
-        let Some(item) = self.disk_designs.get(idx) else {
+        let Some(item) = self.disk_designs.get(idx).cloned() else {
             self.error = Some("Selected disk design is out of range.".to_owned());
             return;
         };
@@ -3597,9 +4794,32 @@ impl Designer1App {
         design.name = item.label.clone();
         let slot = item.slot;
         let label = item.label.clone();
+        let svg_rep = if is_svg_path(&item.source) {
+            compile_svg_file(&item.source, &self.load_options(), None).ok()
+        } else {
+            None
+        };
         match self.rebuild_from_design(design) {
             Ok(()) => {
                 self.selected_disk_index = Some(idx);
+                self.svg_report = svg_rep;
+                if switching_design {
+                    self.selected_svg_element = self
+                        .svg_report
+                        .as_ref()
+                        .and_then(|r| r.elements.first().map(|e| e.id.clone()));
+                    self.hovered_svg_element = None;
+                } else if let Some(rep) = &self.svg_report {
+                    let still_exists = self
+                        .selected_svg_element
+                        .as_ref()
+                        .is_some_and(|id| rep.elements.iter().any(|e| &e.id == id));
+                    if !still_exists {
+                        self.selected_svg_element = rep.elements.first().map(|e| e.id.clone());
+                    }
+                } else {
+                    self.selected_svg_element = None;
+                }
                 if switching_design && self.hoop_preset != HoopPreset::Off {
                     self.auto_select_hoop_for_current_design();
                 }
@@ -3629,7 +4849,15 @@ impl Designer1App {
                     .collect()
             })
             .unwrap_or_default();
-        let mut design = load_inkstitch_json_file(path, &self.load_options())?;
+        let (mut design, maybe_svg_report) = if is_svg_path(path) {
+            let report = compile_svg_file(path, &self.load_options(), None)?;
+            (report.design.clone(), Some(report))
+        } else {
+            (
+                crate::svg::load_design_source_file(path, &self.load_options())?,
+                None,
+            )
+        };
         for (thread, maybe_override) in design.threads.iter_mut().zip(prev_overrides.into_iter()) {
             if let Some(shv_idx) = maybe_override
                 && let Some(updated) = thread.with_shv_override(shv_idx)
@@ -3643,7 +4871,21 @@ impl Designer1App {
             design.name = self.name_override.trim().to_owned();
         }
 
-        self.rebuild_from_design(design)
+        self.rebuild_from_design(design)?;
+        self.svg_report = maybe_svg_report;
+        if let Some(rep) = &self.svg_report {
+            let still_exists = self
+                .selected_svg_element
+                .as_ref()
+                .is_some_and(|id| rep.elements.iter().any(|e| &e.id == id));
+            if !still_exists {
+                self.selected_svg_element = rep.elements.first().map(|e| e.id.clone());
+            }
+        } else {
+            self.selected_svg_element = None;
+            self.hovered_svg_element = None;
+        }
+        Ok(())
     }
 
     fn rebuild_from_design(&mut self, design: Design) -> anyhow::Result<()> {
@@ -4885,38 +6127,92 @@ fn show_slot_design_group(
     }
 }
 
-fn snapshot_folder_json_files(root: &Path) -> Vec<FolderFileSnapshot> {
+fn file_snapshot(path: PathBuf) -> Option<FolderFileSnapshot> {
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos());
+    Some(FolderFileSnapshot {
+        path,
+        modified_ns,
+        len: meta.len(),
+    })
+}
+
+fn is_generated_preview_svg_file(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 1024];
+    let Ok(n) = std::io::Read::read(&mut file, &mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.contains("data-designer1-generated=")
+}
+
+fn snapshot_folder_design_files(root: &Path) -> Vec<FolderFileSnapshot> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path
+        let is_d1_toml = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".d1.toml"));
+        let is_json = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        {
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        let is_svg = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+        if !(is_json || is_svg || is_d1_toml) {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
+        if is_svg && is_generated_preview_svg_file(&path) {
             continue;
         }
-        let modified_ns = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_nanos());
-        out.push(FolderFileSnapshot {
-            path,
-            modified_ns,
-            len: meta.len(),
-        });
+        if let Some(snap) = file_snapshot(path) {
+            out.push(snap);
+        }
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+fn snapshot_single_source_files(path: &Path) -> Vec<FolderFileSnapshot> {
+    let mut out = Vec::new();
+    if let Some(snap) = file_snapshot(path.to_path_buf()) {
+        out.push(snap);
+    }
+    if is_svg_path(path) {
+        let sidecar = sidecar_recipe_path(path);
+        if let Some(snap) = file_snapshot(sidecar) {
+            out.push(snap);
+        }
+    }
+    out
+}
+
+fn truncate_ui_label(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
     out
 }
 
@@ -5146,6 +6442,11 @@ impl GuiSettings {
                         settings.auto_reload_folder = b;
                     }
                 }
+                "live_watch" => {
+                    if let Some(b) = parse_toml_bool(val) {
+                        settings.live_watch = b;
+                    }
+                }
                 "playback_speed" => {
                     if let Some(parsed) = parse_toml_string(val)
                         && let Some(speed) = PlaybackSpeed::parse(&parsed)
@@ -5205,6 +6506,7 @@ impl GuiSettings {
             "auto_reload_folder = {}\n",
             self.auto_reload_folder
         ));
+        out.push_str(&format!("live_watch = {}\n", self.live_watch));
         out.push_str(&format!(
             "playback_speed = \"{}\"\n",
             self.playback_speed.label()
@@ -5331,6 +6633,10 @@ struct CanvasViewParams<'a> {
     solo_thread: Option<usize>,
     thread_indices: &'a [usize],
     show_scrubber: bool,
+    svg_elements: &'a [SvgElementSummary],
+    selected_svg_element: Option<&'a str>,
+    hovered_svg_element: Option<&'a str>,
+    allow_svg_element_pick: bool,
 }
 
 #[derive(Default)]
@@ -5339,6 +6645,7 @@ struct CanvasAction {
     hover_mm: Option<(f32, f32)>,
     jump_stop: Option<isize>,
     set_speed: Option<PlaybackSpeed>,
+    clicked_svg_element: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5359,7 +6666,7 @@ fn draw_design_path(
     action: &mut CanvasAction,
 ) {
     let desired = ui.available_size().max(Vec2::new(240.0, 240.0));
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::drag());
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals().clone();
     painter.rect_filled(rect, 8.0, params.backdrop.bg_color());
@@ -5636,6 +6943,68 @@ fn draw_design_path(
             ],
             cross_stroke,
         );
+    }
+
+    if params.hovered_svg_element != params.selected_svg_element
+        && let Some(id) = params.hovered_svg_element
+        && let Some(el) = params.svg_elements.iter().find(|e| e.id == id)
+        && let Some([left, bottom, right, top]) = el.bounds_units
+    {
+        let box_rect = Rect::from_min_max(map(left, top), map(right, bottom)).expand(3.0);
+        draw_dashed_rect(&painter, box_rect, Stroke::new(1.5_f32, params.theme.info_fg));
+        let label = el.label.as_deref().unwrap_or(&el.id);
+        painter.text(
+            box_rect.left_top() + Vec2::new(2.0, -2.0),
+            egui::Align2::LEFT_BOTTOM,
+            truncate_ui_label(label, 28),
+            egui::FontId::monospace(10.5),
+            params.theme.info_fg,
+        );
+    }
+    if let Some(id) = params.selected_svg_element
+        && let Some(el) = params.svg_elements.iter().find(|e| e.id == id)
+        && let Some([left, bottom, right, top]) = el.bounds_units
+    {
+        let box_rect = Rect::from_min_max(map(left, top), map(right, bottom)).expand(3.0);
+        draw_dashed_rect(
+            &painter,
+            box_rect,
+            Stroke::new(2.0_f32, params.theme.accent_fill),
+        );
+        let label = el.label.as_deref().unwrap_or(&el.id);
+        painter.text(
+            box_rect.left_top() + Vec2::new(2.0, -2.0),
+            egui::Align2::LEFT_BOTTOM,
+            truncate_ui_label(label, 28),
+            egui::FontId::monospace(10.5),
+            params.theme.accent_fill,
+        );
+    }
+
+    if params.allow_svg_element_pick
+        && response.clicked()
+        && let Some(pos) = response.interact_pointer_pos()
+        && rect.contains(pos)
+    {
+        let x_u = ((pos.x - center.x) / scale + design_center_x).round() as i32;
+        let y_u = ((center.y - pos.y) / scale + design_center_y).round() as i32;
+        let picked = params
+            .svg_elements
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, el)| {
+                let [left, bottom, right, top] = el.bounds_units?;
+                if x_u >= left - 15 && x_u <= right + 15 && y_u >= bottom - 15 && y_u <= top + 15 {
+                    let area = ((right - left).max(1) as i64) * ((top - bottom).max(1) as i64);
+                    Some((area, std::cmp::Reverse(idx), el.id.as_str()))
+                } else {
+                    None
+                }
+            })
+            .min();
+        if let Some((_, _, id)) = picked {
+            action.clicked_svg_element = Some(id.to_owned());
+        }
     }
 
     action.hover_mm = ui
@@ -6485,6 +7854,7 @@ mod tests {
             dark_mode: false,
             canvas_backdrop: CanvasBackdrop::DarkSlate,
             auto_reload_folder: true,
+            live_watch: false,
             playback_speed: PlaybackSpeed::Fast4x,
             recent_paths: vec![
                 PathBuf::from(r#"/tmp/folder "two""#),
@@ -6511,6 +7881,7 @@ mod tests {
             dark_mode: false,
             canvas_backdrop: CanvasBackdrop::MachineAmber,
             auto_reload_folder: true,
+            live_watch: false,
             playback_speed: PlaybackSpeed::Fast2x,
             recent_paths: vec![PathBuf::from("/tmp/recent.json")],
         };
@@ -6526,6 +7897,7 @@ mod tests {
         assert!(!updated.dark_mode);
         assert_eq!(updated.canvas_backdrop, CanvasBackdrop::MachineAmber);
         assert!(updated.auto_reload_folder);
+        assert!(!updated.live_watch);
         assert_eq!(updated.playback_speed, PlaybackSpeed::Fast2x);
         assert_eq!(
             updated.recent_paths,
@@ -6683,5 +8055,74 @@ mod tests {
         app.restore_stashed_folder();
         assert!(app.disk_root.is_some());
         assert!(app.stashed_folder.is_none());
+    }
+
+    #[test]
+    fn headless_ui_renders_svg_stitcher_and_saves_sidecar_recipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let svg_path = dir.path().join("studio_sample.svg");
+        let svg_src = r##"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
+  <path id="badge_fill" d="M 4 4 H 28 V 36 H 4 Z M 11 12 V 28 H 21 V 12 Z" fill="#dc2626" fill-rule="evenodd" />
+  <g id="satin_stripe" stroke="#0e5fbb" fill="none">
+    <path d="M 32 8 C 38 6, 48 6, 54 10" stroke-width="0.6" />
+    <path d="M 32 14 C 38 12, 48 12, 54 16" stroke-width="0.6" />
+    <path d="M 43 5 L 43 16" stroke-width="0.4" />
+  </g>
+  <path id="run_border" d="M 32 22 L 54 22 L 54 34 L 32 34" fill="none" stroke="#16a34a" stroke-width="0.5" />
+  <text id="monogram" x="34" y="30" font-size="6" fill="#111827">D1</text>
+</svg>"##;
+        fs::write(&svg_path, svg_src).unwrap();
+
+        let mut app = Designer1App::default();
+        app.open_path(svg_path.clone());
+        assert!(app.error.is_none(), "unexpected error: {:?}", app.error);
+        let initial_report = app
+            .svg_report
+            .as_ref()
+            .expect("svg_report should be populated");
+        assert!(initial_report.elements.len() >= 4);
+        assert!(app.shv_bytes.is_some());
+        assert!(app.selected_svg_element.is_some());
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions());
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 860.0))),
+            ..Default::default()
+        };
+
+        app.inspector_tab = InspectorTab::Stitcher;
+        app.dark_mode = true;
+        app.apply_visuals(&ctx);
+        let _ = ctx.run_ui(raw.clone(), |ui| app.show_app_ui(ui));
+
+        app.dark_mode = false;
+        app.apply_visuals(&ctx);
+        app.selected_svg_element = Some("satin_stripe".to_owned());
+        let _ = ctx.run_ui(raw.clone(), |ui| app.show_app_ui(ui));
+
+        let mut recipe = app.svg_report.as_ref().unwrap().recipe.clone();
+        recipe.elements.entry("run_border".to_owned()).or_default().kind =
+            Some(StitchKindChoice::Bean);
+        recipe
+            .elements
+            .entry("badge_fill".to_owned())
+            .or_default()
+            .angle_deg = Some(45.0);
+        app.apply_svg_recipe_edit(recipe);
+        app.add_standalone_lettering_block();
+        let _ = ctx.run_ui(raw, |ui| app.show_app_ui(ui));
+
+        assert!(app.error.is_none(), "unexpected error after edit: {:?}", app.error);
+        let sidecar = sidecar_recipe_path(&svg_path);
+        assert!(sidecar.is_file(), "missing sidecar {}", sidecar.display());
+        let saved = crate::svg::load_sidecar_recipe(&svg_path).unwrap().unwrap();
+        assert_eq!(
+            saved.elements.get("run_border").and_then(|o| o.kind),
+            Some(StitchKindChoice::Bean)
+        );
+        assert_eq!(saved.extra_lettering.len(), 1);
+        let shv = app.shv_bytes.as_ref().unwrap();
+        assert!(validate_generated_shv(shv).is_ok());
     }
 }

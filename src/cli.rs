@@ -1,5 +1,5 @@
 use crate::disk::{DiskExportOptions, export_single_menu_disk};
-use crate::inkstitch::{LoadOptions, load_inkstitch_json_file};
+use crate::inkstitch::LoadOptions;
 use crate::model::{
     Design, DesignPreflight, DesignStats, InputYAxis, SignatureMode, StitchMetrics, Thread,
 };
@@ -8,6 +8,7 @@ use crate::shv::{
     ShvOptions, ShvReadbackReport, build_shv, design_from_shv, parse_generated_shv,
     validate_generated_shv,
 };
+use crate::svg::load_design_source_file;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(name = "designer1")]
-#[command(about = "Experimental Ink/Stitch JSON to Husqvarna/Viking Designer 1 SHV converter")]
+#[command(about = "SVG & Ink/Stitch JSON to Husqvarna/Viking Designer 1 SHV converter")]
 #[command(version)]
 struct Cli {
     #[command(subcommand)]
@@ -24,24 +25,24 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Convert Ink/Stitch JSON into an SHV design file.
+    /// Convert an SVG or Ink/Stitch JSON file into an SHV design file.
     Convert(ConvertArgs),
-    /// Read JSON, normalize it, and print design statistics.
+    /// Read SVG, JSON, or SHV, normalize it, and print design statistics.
     Inspect(InspectArgs),
     /// Write a quick SVG preview of the normalized stitch path.
     PreviewSvg(PreviewSvgArgs),
     /// Validate/read back a generated SHV file.
     ValidateShv(ValidateShvArgs),
-    /// Export a folder of JSON files as a single-menu Designer 1 disk layout.
+    /// Export a folder of SVG/JSON files as a single-menu Designer 1 disk layout.
     ExportDisk(ExportDiskArgs),
 }
 
 #[derive(Debug, Args)]
 struct CommonInputArgs {
-    /// Ink/Stitch JSON file.
+    /// Input design file (.svg, .json, or .shv where supported).
     input: PathBuf,
 
-    /// Coordinate scale into SHV units. Default assumes Ink/Stitch JSON units are already 0.1 mm-ish.
+    /// Coordinate scale multiplier (1.0 preserves physical mm for SVG and 0.1 mm units for JSON).
     #[arg(long, default_value_t = 1.0)]
     scale: f64,
 
@@ -226,7 +227,7 @@ where
 }
 
 fn convert(args: ConvertArgs) -> Result<()> {
-    let mut design = load_inkstitch_json_file(&args.common.input, &args.common.load_options())?;
+    let mut design = load_design_source_file(&args.common.input, &args.common.load_options())?;
     if let Some(name) = &args.name {
         design.name = name.clone();
     }
@@ -289,7 +290,7 @@ fn load_design_input(args: &CommonInputArgs) -> Result<(Design, Option<ShvReadba
         let (design, report) = design_from_shv(&bytes)?;
         Ok((design, Some(report)))
     } else {
-        let design = load_inkstitch_json_file(&args.input, &args.load_options())?;
+        let design = load_design_source_file(&args.input, &args.load_options())?;
         Ok((design, None))
     }
 }
@@ -469,5 +470,51 @@ mod tests {
         assert!(sheet.contains("DESIGNER 1 SHV COLOR"));
         assert!(sheet.contains("START REC"));
         assert!(sheet.contains("@1"));
+    }
+
+    #[test]
+    fn cli_end_to_end_svg_convert_inspect_and_export_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let svg_path = dir.path().join("patch.svg");
+        let shv_path = dir.path().join("patch.SHV");
+        let svg_doc = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="80mm" viewBox="0 0 80 80">
+          <rect id="bg" x="10" y="10" width="60" height="60" fill="#0e5fbb" stroke="none"/>
+          <text id="lbl" x="40" y="44" font-size="12" text-anchor="middle" fill="#ffffff">D1</text>
+        </svg>"##;
+        std::fs::write(&svg_path, svg_doc).unwrap();
+
+        let Cli {
+            command: Command::Convert(conv_args),
+        } = Cli::parse_from([
+            "designer1",
+            "convert",
+            svg_path.to_str().unwrap(),
+            "--output",
+            shv_path.to_str().unwrap(),
+        ])
+        else {
+            panic!("expected Convert");
+        };
+        convert(conv_args).unwrap();
+        assert!(shv_path.is_file());
+
+        let Cli {
+            command: Command::Inspect(inspect_args),
+        } = Cli::parse_from(["designer1", "inspect", svg_path.to_str().unwrap()])
+        else {
+            panic!("expected Inspect");
+        };
+        let (design, _) = load_design_input(&inspect_args.common).unwrap();
+        assert!(design.stats().stitches > 500);
+        assert!(design.preflight().fits_standard_100);
+
+        let Cli {
+            command: Command::ExportDisk(disk_args),
+        } = Cli::parse_from(["designer1", "export-disk", dir.path().to_str().unwrap()])
+        else {
+            panic!("expected ExportDisk");
+        };
+        export_disk(disk_args).unwrap();
+        assert!(dir.path().join("MENU_01").join("DES01_01.SHV").is_file());
     }
 }
