@@ -1,0 +1,6 @@
+schema_version = 1
+name = "designer1-rs"
+default_target = "main"
+
+[commands.deploy]
+argv = ["mise", "run", "install"]
