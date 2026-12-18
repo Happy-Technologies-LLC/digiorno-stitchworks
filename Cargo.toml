@@ -10,6 +10,7 @@ repository = "https://github.com/Jcd1230/digiorno-stitchworks"
 
 [dependencies]
 anyhow = "1.0"
+bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4.6.1", features = ["derive"] }
 eframe = { version = "0.34.3", default-features = true }
 egui = "0.34.3"
@@ -34,6 +35,9 @@ ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 [target.'cfg(windows)'.dependencies]
 ureq = { version = "3.5", default-features = false, features = ["native-tls"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+
+[dev-dependencies]
+pollster = "0.4"
 
 [lib]
 name = "designer1_tools"

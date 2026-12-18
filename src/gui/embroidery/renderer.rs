@@ -1,0 +1,369 @@
+//! Render into a regular egui texture so the canvas gets its own depth buffer,
+//! clipping and antialiasing without changing the rest of the application's UI.
+use super::{
+    View,
+    scene::{Scene, Stitch},
+};
+use eframe::{
+    egui_wgpu::RenderState,
+    wgpu::{self, util::DeviceExt},
+};
+use egui::{Rect, TextureId, Vec2};
+
+const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+// The GLSL backend cannot textureLoad a depth texture. Store the winning
+// fragment's height separately for the contact shadow pass on all backends.
+const HEIGHT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+
+struct Geometry {
+    bounds: Rect,
+    counts: Vec<u32>,
+    instances: wgpu::Buffer,
+}
+
+pub(super) struct Renderer {
+    cloth: wgpu::RenderPipeline,
+    shadows: wgpu::RenderPipeline,
+    thread: wgpu::RenderPipeline,
+    uniform: wgpu::Buffer,
+    bindings: wgpu::BindGroup,
+    indices: wgpu::Buffer,
+    coarse_start: u32,
+    geometry: Option<Geometry>,
+    target: Option<Target>,
+    last_frame: Option<(View, u32)>,
+}
+
+impl Renderer {
+    pub fn new(gpu: &RenderState) -> Self {
+        let device = &gpu.device;
+        let shader = device.create_shader_module(wgpu::include_wgsl!("embroidery.wgsl"));
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Embroidery view"),
+            size: size_of::<View>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Embroidery view"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Embroidery view"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Embroidery"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let instance_layout = [wgpu::VertexBufferLayout {
+            array_stride: size_of::<Stitch>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x4, 1 => Float32x3, 2 => Unorm8x4, 3 => Uint32
+            ],
+        }];
+        let surfaces = [Some(COLOR.into()), Some(HEIGHT.into())];
+        let shadow = [Some(wgpu::ColorTargetState {
+            format: COLOR,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let pipeline =
+            |vertex, fragment, buffers: &[wgpu::VertexBufferLayout<'_>], shadows: bool| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(fragment),
+                    layout: (!shadows).then_some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some(vertex),
+                        buffers,
+                        compilation_options: Default::default(),
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: (!shadows).then_some(wgpu::DepthStencilState {
+                        format: DEPTH,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(fragment),
+                        targets: if shadows { &shadow } else { &surfaces },
+                        compilation_options: Default::default(),
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+
+        // Each index addresses one of 11 rings of 12 vertices in thread_vertex.
+        // At a distance reuse just the silhouette and crown of the same mesh.
+        let mut indices = Vec::<u16>::new();
+        append_tube(
+            &mut indices,
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0],
+        );
+        let coarse_start = indices.len() as u32;
+        append_tube(
+            &mut indices,
+            &[0, 3, 5, 7, 10],
+            &[0, 2, 3, 4, 6, 8, 9, 10, 0],
+        );
+        Self {
+            cloth: pipeline("cloth_vertex", "cloth_color", &[], false),
+            shadows: pipeline("cloth_vertex", "contact_shadows", &[], true),
+            thread: pipeline("thread_vertex", "thread_color", &instance_layout, false),
+            uniform,
+            bindings,
+            coarse_start,
+            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Thread mesh"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            geometry: None,
+            target: None,
+            last_frame: None,
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.geometry = None;
+        self.last_frame = None;
+    }
+
+    pub fn prepare(&mut self, gpu: &RenderState, build: impl FnOnce() -> Scene) -> Rect {
+        self.geometry
+            .get_or_insert_with(|| {
+                let scene = build();
+                Geometry {
+                    bounds: scene.bounds,
+                    counts: scene.counts,
+                    instances: gpu
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("Top stitches"),
+                            contents: bytemuck::cast_slice(&scene.stitches),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        }),
+                }
+            })
+            .bounds
+    }
+
+    pub fn draw(
+        &mut self,
+        gpu: &RenderState,
+        pixels: Vec2,
+        view: View,
+        visible: usize,
+    ) -> TextureId {
+        let geometry = self.geometry.as_ref().unwrap();
+        let count = geometry.counts[visible];
+        let size = target_size(pixels, gpu.device.limits().max_texture_dimension_2d);
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|target| target.size != size)
+        {
+            self.target = Some(Target::new(gpu, size, &self.uniform, &self.shadows));
+            self.last_frame = None;
+        }
+        let target = self.target.as_ref().unwrap();
+        if self.last_frame == Some((view, count)) {
+            return target.id;
+        }
+        self.last_frame = Some((view, count));
+        gpu.queue
+            .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&view));
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Embroidery"),
+                color_attachments: &[
+                    Some(attachment(
+                        &target.color,
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    )),
+                    Some(attachment(
+                        &target.height,
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    )),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &target.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.bindings, &[]);
+            pass.set_pipeline(&self.cloth);
+            pass.draw(0..3, 0..1);
+            if count > 0 {
+                pass.set_vertex_buffer(0, geometry.instances.slice(..));
+                pass.set_pipeline(&self.thread);
+                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
+                let diameter_pixels = view.radius * size[0] as f32 / view.half_extent[0];
+                let range = if diameter_pixels < 4.0 {
+                    self.coarse_start..(self.indices.size() / 2) as u32
+                } else {
+                    0..self.coarse_start
+                };
+                pass.draw_indexed(range, 0, 0..count);
+            }
+        }
+        if count > 0 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Contact shadows"),
+                color_attachments: &[Some(attachment(&target.color, wgpu::LoadOp::Load))],
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &target.shadow_inputs, &[]);
+            pass.set_pipeline(&self.shadows);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        target.id
+    }
+}
+
+fn attachment(
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPassColorAttachment<'_> {
+    wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load,
+            store: wgpu::StoreOp::Store,
+        },
+    }
+}
+
+fn append_tube(indices: &mut Vec<u16>, rings: &[u16], sides: &[u16]) {
+    for ring in rings.windows(2) {
+        for side in sides.windows(2) {
+            let a = ring[0] * 12;
+            let b = ring[1] * 12;
+            indices.extend([
+                a + side[0],
+                b + side[0],
+                a + side[1],
+                a + side[1],
+                b + side[0],
+                b + side[1],
+            ]);
+        }
+    }
+}
+
+// Linear filtering resolves four subpixels per pixel on typical canvases.
+// Bound the cost on high-DPI displays and during window resizing.
+fn target_size(pixels: Vec2, limit: u32) -> [u32; 2] {
+    let scale = (6_000_000.0 / (pixels.x * pixels.y))
+        .sqrt()
+        .min(limit as f32 / pixels.max_elem())
+        .min(2.0);
+    [pixels.x, pixels.y].map(|v| (v * scale).round().max(1.0) as u32)
+}
+
+struct Target {
+    gpu: RenderState,
+    id: TextureId,
+    size: [u32; 2],
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    height: wgpu::TextureView,
+    shadow_inputs: wgpu::BindGroup,
+}
+
+impl Target {
+    fn new(
+        gpu: &RenderState,
+        size: [u32; 2],
+        uniform: &wgpu::Buffer,
+        shadows: &wgpu::RenderPipeline,
+    ) -> Self {
+        let make_view = |format, extra| {
+            gpu.device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Embroidery canvas"),
+                    size: wgpu::Extent3d {
+                        width: size[0],
+                        height: size[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | extra,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let color = make_view(COLOR, wgpu::TextureUsages::TEXTURE_BINDING);
+        let height = make_view(HEIGHT, wgpu::TextureUsages::TEXTURE_BINDING);
+        let depth = make_view(DEPTH, wgpu::TextureUsages::empty());
+        let shadow_inputs = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Contact shadows"),
+            layout: &shadows.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&height),
+                },
+            ],
+        });
+        let id = gpu.renderer.write().register_native_texture(
+            &gpu.device,
+            &color,
+            wgpu::FilterMode::Linear,
+        );
+        Self {
+            gpu: gpu.clone(),
+            id,
+            size,
+            color,
+            depth,
+            height,
+            shadow_inputs,
+        }
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        self.gpu.renderer.write().free_texture(&self.id);
+    }
+}

@@ -196,6 +196,17 @@ The GUI is intended as both a working frontend and an inspection surface. It sup
 
 Canvas shortcuts: `Space` (play/pause stitch order), `←`/`→` and `Shift+←`/`→` (step 1 or 10 stitches), `[`/`]` (previous/next color stop), `H` (cycle RGB / 4bpp / Stitch-Length Heatmap), `G` (1 cm grid), `J` (jumps), `F` (fit/reset view), `1–6` (select slot), and `F5` / `Ctrl+R` (rebuild folder). Gotek uploads can either replace the complete slot with the existing single-menu layout or replace one selected `MENU_0X` directory while preserving the other menus and root files.
 
+### 3D embroidery preview
+
+Open a design and click **3D** in the canvas toolbar, or press `V` to switch between the path and embroidery views. Both views share the playback position and selected thread stop.
+
+- Drag horizontally to rotate and vertically to tilt up to 72° from overhead. The camera stays above the fabric.
+- Scroll to zoom toward the pointer. Right-drag or Shift-drag to pan. **Fit** (`F`) returns to a centered overhead view.
+- Click the **Cloth** swatch to choose a fabric color. The app remembers it across sessions.
+- Open **View** to adjust the camera angles, light direction and thread width.
+
+The preview uses the decoded stitch order, original thread colors and any manual SHV color overrides. It estimates thread height at crossings. Fabric stretch, tension and puckering can change the physical result. Preview controls leave the machine files unchanged.
+
 ### App updates
 
 Official x86-64 Windows and Linux builds can check for updates under **App updates**

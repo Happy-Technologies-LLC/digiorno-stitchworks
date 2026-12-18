@@ -899,12 +899,14 @@ name = "designer1-tools"
 version = "0.1.6"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "clap",
  "eframe",
  "egui",
  "egui-phosphor",
  "flate2",
  "kurbo",
+ "pollster",
  "rfd",
  "roxmltree",
  "semver",

@@ -1,4 +1,6 @@
-use crate::color::SHV_PALETTE;
+mod embroidery;
+
+use crate::color::{Rgb, SHV_PALETTE};
 use crate::disk::{
     DiskDesignInput, DiskExportOptions, MHV_PREVIEW_HEIGHT, MHV_PREVIEW_WIDTH, build_menu_assets,
     export_single_menu_disk_from_designs, load_disk_designs, render_mhv_preview_pixels,
@@ -163,6 +165,7 @@ struct GuiSettings {
     density: Density,
     dark_mode: bool,
     canvas_backdrop: CanvasBackdrop,
+    cloth_color: Rgb,
     auto_reload_folder: bool,
     live_watch: bool,
     playback_speed: PlaybackSpeed,
@@ -176,6 +179,7 @@ impl Default for GuiSettings {
             density: Density::default(),
             dark_mode: true,
             canvas_backdrop: CanvasBackdrop::LinenLight,
+            cloth_color: embroidery::LINEN,
             auto_reload_folder: false,
             live_watch: true,
             playback_speed: PlaybackSpeed::Normal,
@@ -445,10 +449,9 @@ pub fn run_with_path(initial_path: Option<PathBuf>) -> eframe::Result {
         "Designer 1 Studio",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(Designer1App::new_with_path(
-                &cc.egui_ctx,
-                initial_path,
-            )))
+            let mut app = Designer1App::new_with_path(&cc.egui_ctx, initial_path);
+            app.embroidery.gpu = cc.wgpu_render_state.clone();
+            Ok(Box::new(app))
         }),
     )
 }
@@ -472,11 +475,7 @@ struct Designer1App {
     center: bool,
     input_y_axis: InputYAxis,
     signature: SignatureMode,
-    show_cm_grid: bool,
-    show_jumps: bool,
-    canvas_color_mode: CanvasColorMode,
-    canvas_backdrop: CanvasBackdrop,
-    hoop_preset: HoopPreset,
+    path_view: PathView,
     solo_thread: Option<usize>,
     stitch_scrub_pct: f64,
     stitch_steps: Vec<ShvStep>,
@@ -487,8 +486,7 @@ struct Designer1App {
     playback_speed: PlaybackSpeed,
     last_play_tick: Option<Instant>,
     canvas_hover_mm: Option<(f32, f32)>,
-    path_zoom: f32,
-    path_pan: Vec2,
+    embroidery: embroidery::Preview,
     show_color_debug: bool,
     dark_mode: bool,
     density: Density,
@@ -563,11 +561,7 @@ impl Default for Designer1App {
             center: true,
             input_y_axis: InputYAxis::Down,
             signature: SignatureMode::Official,
-            show_cm_grid: true,
-            show_jumps: true,
-            canvas_color_mode: CanvasColorMode::ThreadRgb,
-            canvas_backdrop: CanvasBackdrop::LinenLight,
-            hoop_preset: HoopPreset::Standard100,
+            path_view: PathView::default(),
             solo_thread: None,
             stitch_scrub_pct: 100.0,
             stitch_steps: Vec::new(),
@@ -578,8 +572,7 @@ impl Default for Designer1App {
             playback_speed: PlaybackSpeed::Normal,
             last_play_tick: None,
             canvas_hover_mm: None,
-            path_zoom: 1.0,
-            path_pan: Vec2::ZERO,
+            embroidery: embroidery::Preview::default(),
             show_color_debug: false,
             dark_mode: true,
             density: Density::default(),
@@ -723,7 +716,8 @@ impl Designer1App {
         let settings = GuiSettings::load();
         app.density = settings.density;
         app.dark_mode = settings.dark_mode;
-        app.canvas_backdrop = settings.canvas_backdrop;
+        app.path_view.backdrop = settings.canvas_backdrop;
+        app.embroidery.cloth = settings.cloth_color;
         app.auto_reload_folder = settings.auto_reload_folder;
         app.live_watch = settings.live_watch;
         app.playback_speed = settings.playback_speed;
@@ -756,7 +750,8 @@ impl Designer1App {
                 .then(|| self.last_open_dir.clone()),
             density: self.density,
             dark_mode: self.dark_mode,
-            canvas_backdrop: self.canvas_backdrop,
+            canvas_backdrop: self.path_view.backdrop,
+            cloth_color: self.embroidery.cloth,
             auto_reload_folder: self.auto_reload_folder,
             live_watch: self.live_watch,
             playback_speed: self.playback_speed,
@@ -1111,18 +1106,27 @@ impl Designer1App {
             if ctx.input(|i| i.key_pressed(Key::Space)) {
                 self.toggle_stitch_playback();
             }
+            if ctx.input(|i| i.key_pressed(Key::V) && i.modifiers.is_none()) {
+                self.embroidery.enabled = !self.embroidery.enabled;
+            }
             if ctx.input(|i| i.key_pressed(Key::G)) {
-                self.show_cm_grid = !self.show_cm_grid;
+                self.embroidery.enabled = false;
+                self.path_view.show_cm_grid = !self.path_view.show_cm_grid;
             }
             if ctx.input(|i| i.key_pressed(Key::J)) {
-                self.show_jumps = !self.show_jumps;
+                self.embroidery.enabled = false;
+                self.path_view.show_jumps = !self.path_view.show_jumps;
             }
             if ctx.input(|i| i.key_pressed(Key::H)) {
-                self.canvas_color_mode = self.canvas_color_mode.next();
+                self.embroidery.enabled = false;
+                self.path_view.color_mode = self.path_view.color_mode.next();
             }
             if ctx.input(|i| i.key_pressed(Key::F)) {
-                self.path_zoom = 1.0;
-                self.path_pan = Vec2::ZERO;
+                if self.embroidery.enabled {
+                    self.embroidery.fit();
+                } else {
+                    self.path_view.fit();
+                }
             }
             let step_mag = if ctx.input(|i| i.modifiers.shift) {
                 10isize
@@ -1572,12 +1576,14 @@ impl Designer1App {
                             ("Space", "Play / pause stitch simulation"),
                             ("← / →", "Step -1 / +1 machine stitch (Shift: ±10)"),
                             ("[ / ]", "Jump to previous / next color stop"),
-                            ("G", "Toggle 1 cm grid"),
+                            ("V", "Switch between 2D and 3D"),
+                            ("G", "Toggle 1 cm grid in 2D"),
                             ("J", "Toggle jump & trim stitch lines"),
                             ("H", "Cycle color mode (RGB / 4bpp / Heatmap)"),
                             ("F", "Fit design in canvas"),
                             ("F5 / Ctrl+R", "Reload active SVG or disk folder"),
-                            ("Drag", "Pan stitch canvas"),
+                            ("Drag", "Pan in 2D or rotate and tilt in 3D"),
+                            ("Right / Shift drag", "Pan in 3D"),
                             ("Click (Stitcher)", "Select SVG element on canvas"),
                             ("Scroll", "Cursor-centered zoom"),
                             ("Drop file", "Load .svg, .json, .shv, .img, or folder"),
@@ -2371,7 +2377,8 @@ impl Designer1App {
             if (preflight.long_stitch_count_7mm > 0
                 || preflight.split_stitch_count_12_7mm > 0
                 || preflight.dense_knot_clusters > 0)
-                && self.canvas_color_mode != CanvasColorMode::LengthHeatmap
+                && (self.embroidery.enabled
+                    || self.path_view.color_mode != CanvasColorMode::LengthHeatmap)
             {
                 ui.add_space(4.0);
                 if ui
@@ -2379,7 +2386,8 @@ impl Designer1App {
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .clicked()
                 {
-                    self.canvas_color_mode = CanvasColorMode::LengthHeatmap;
+                    self.embroidery.enabled = false;
+                    self.path_view.color_mode = CanvasColorMode::LengthHeatmap;
                 }
             }
         });
@@ -3855,7 +3863,6 @@ impl Designer1App {
             let stats = design.stats();
             let estimated_seconds = design.stitch_metrics().total_seconds;
             let slot_tag = self.active_slot_badge();
-            let show_scrubber = true;
             let svg_elements = self
                 .svg_report
                 .as_ref()
@@ -3866,43 +3873,32 @@ impl Designer1App {
                 slot_tag: &slot_tag,
                 stats: &stats,
                 estimated_seconds,
-                backdrop: self.canvas_backdrop,
-                hoop_preset: self.hoop_preset,
-                color_mode: self.canvas_color_mode,
                 playback_speed: self.playback_speed,
                 solo_thread: self.solo_thread,
                 thread_indices: &self.canvas_thread_indices,
-                show_scrubber,
+                stitch_steps: &self.stitch_steps,
                 svg_elements,
                 selected_svg_element: self.selected_svg_element.as_deref(),
                 hovered_svg_element: self.hovered_svg_element.as_deref(),
                 allow_svg_element_pick: self.svg_report.is_some()
                     && self.inspector_tab == InspectorTab::Stitcher,
             };
-            let mut action = CanvasAction::default();
-            let prev_backdrop = self.canvas_backdrop;
+            let prev_backdrop = self.path_view.backdrop;
             let prev_visible = self.visible_stitches;
-            draw_design_path(
+            let action = draw_canvas(
                 ui,
+                &mut self.embroidery,
                 canvas_design,
                 &canvas_state,
-                &mut self.show_cm_grid,
-                &mut self.show_jumps,
-                &mut self.canvas_color_mode,
-                &mut self.canvas_backdrop,
-                &mut self.hoop_preset,
-                &self.stitch_steps,
+                &mut self.path_view,
                 &mut self.visible_stitches,
                 &mut self.stitch_playing,
-                &mut self.path_zoom,
-                &mut self.path_pan,
-                &mut action,
             );
             self.canvas_hover_mm = action.hover_mm;
             if let Some(clicked_id) = action.clicked_svg_element {
                 self.selected_svg_element = Some(clicked_id);
             }
-            if self.canvas_backdrop != prev_backdrop {
+            if self.path_view.backdrop != prev_backdrop || self.embroidery.take_cloth_change(ui) {
                 self.save_settings();
             }
             if let Some(speed) = action.set_speed {
@@ -4105,8 +4101,8 @@ impl Designer1App {
         self.stitch_playing = false;
         self.lcd_view = LcdView::ShvThumb;
         self.gotek_pending_confirm = None;
-        self.path_zoom = 1.0;
-        self.path_pan = Vec2::ZERO;
+        self.path_view.fit();
+        self.embroidery.new_design();
         self.rebuild_current();
         if self.design.is_some() {
             self.record_recent_path(&path);
@@ -4146,10 +4142,8 @@ impl Designer1App {
                 self.disk_designs.clear();
                 self.selected_disk_index = None;
                 self.name_override = design.name.clone();
-                self.stitch_steps = steps;
-                self.canvas_design = Some(design.clone());
-                self.canvas_thread_indices = (0..design.threads.len()).collect();
-                self.visible_stitches = self.stitch_steps.len();
+                self.set_canvas(design.clone(), steps, (0..design.threads.len()).collect());
+                self.embroidery.new_design();
                 self.design = Some(design);
                 self.shv_bytes = Some(bytes);
                 self.report = Some(report);
@@ -4160,8 +4154,7 @@ impl Designer1App {
                 self.stitch_playing = false;
                 self.lcd_view = LcdView::ShvThumb;
                 self.gotek_pending_confirm = None;
-                self.path_zoom = 1.0;
-                self.path_pan = Vec2::ZERO;
+                self.path_view.fit();
                 self.auto_select_hoop_for_current_design();
                 self.record_recent_path(&path);
                 self.status = format!("Loaded SHV {}", path.display());
@@ -4225,10 +4218,8 @@ impl Designer1App {
         self.folder_changed_on_disk = false;
         self.gotek_preview_source = Some((slot, entry.path.clone()));
         self.name_override = design.name.clone();
-        self.stitch_steps = steps;
-        self.canvas_design = Some(design.clone());
-        self.canvas_thread_indices = (0..design.threads.len()).collect();
-        self.visible_stitches = self.stitch_steps.len();
+        self.set_canvas(design.clone(), steps, (0..design.threads.len()).collect());
+        self.embroidery.new_design();
         self.design = Some(design);
         self.shv_bytes = Some(bytes);
         self.report = Some(report);
@@ -4238,8 +4229,7 @@ impl Designer1App {
         self.stitch_scrub_pct = 100.0;
         self.stitch_playing = false;
         self.lcd_view = LcdView::ShvThumb;
-        self.path_zoom = 1.0;
-        self.path_pan = Vec2::ZERO;
+        self.path_view.fit();
         self.auto_select_hoop_for_current_design();
         self.status = format!(
             "Previewing {} from Gotek slot {slot:03} ({})",
@@ -4267,8 +4257,7 @@ impl Designer1App {
         self.folder_changed_on_disk = stashed.folder_changed_on_disk;
         self.mhv_texture_dirty = true;
         self.shv_texture_dirty = true;
-        self.path_zoom = 1.0;
-        self.path_pan = Vec2::ZERO;
+        self.path_view.fit();
         if !self.disk_designs.is_empty() {
             let target = stashed
                 .selected_disk_index
@@ -4342,6 +4331,7 @@ impl Designer1App {
         self.selected_disk_index = None;
         self.design = None;
         self.canvas_design = None;
+        self.embroidery.invalidate();
         self.shv_bytes = None;
         self.report = None;
         self.preview_bytes = None;
@@ -4449,6 +4439,7 @@ impl Designer1App {
                     self.status = "Rebuild failed.".to_owned();
                     self.design = None;
                     self.canvas_design = None;
+                    self.embroidery.invalidate();
                     self.shv_bytes = None;
                     self.report = None;
                     self.preview_bytes = None;
@@ -4638,8 +4629,7 @@ impl Designer1App {
                 self.gotek_pending_confirm = None;
                 self.lcd_view = LcdView::MhvGrid;
                 self.mhv_texture_dirty = true;
-                self.path_zoom = 1.0;
-                self.path_pan = Vec2::ZERO;
+                self.path_view.fit();
                 if !self.disk_designs.is_empty() {
                     self.select_disk_design(0);
                     self.auto_select_hoop_for_current_design();
@@ -4659,7 +4649,7 @@ impl Designer1App {
 
     fn auto_select_hoop_for_current_design(&mut self) {
         if let Some(design) = &self.design {
-            self.hoop_preset = HoopPreset::smallest_fitting(&design.stats());
+            self.path_view.hoop_preset = HoopPreset::smallest_fitting(&design.stats());
         }
     }
 
@@ -4684,6 +4674,7 @@ impl Designer1App {
                 self.selected_disk_index = Some(idx);
                 self.svg_report = svg_rep;
                 if switching_design {
+                    self.embroidery.new_design();
                     self.selected_svg_element = self
                         .svg_report
                         .as_ref()
@@ -4700,7 +4691,7 @@ impl Designer1App {
                 } else {
                     self.selected_svg_element = None;
                 }
-                if switching_design && self.hoop_preset != HoopPreset::Off {
+                if switching_design && self.path_view.hoop_preset != HoopPreset::Off {
                     self.auto_select_hoop_for_current_design();
                 }
                 self.name_override = label.clone();
@@ -4768,6 +4759,14 @@ impl Designer1App {
         Ok(())
     }
 
+    fn set_canvas(&mut self, design: Design, steps: Vec<ShvStep>, thread_indices: Vec<usize>) {
+        self.embroidery.invalidate();
+        self.canvas_design = Some(design);
+        self.canvas_thread_indices = thread_indices;
+        self.visible_stitches = steps.len();
+        self.stitch_steps = steps;
+    }
+
     fn rebuild_from_design(&mut self, design: Design) -> anyhow::Result<()> {
         let options = ShvOptions {
             name: None,
@@ -4788,10 +4787,7 @@ impl Designer1App {
                 *thread = source.clone();
             }
         }
-        self.canvas_design = Some(canvas_design);
-        self.canvas_thread_indices = thread_indices;
-        self.stitch_steps = steps;
-        self.visible_stitches = self.stitch_steps.len();
+        self.set_canvas(canvas_design, steps, thread_indices);
         self.design = Some(design);
         self.shv_bytes = Some(shv);
         self.report = Some(report);
@@ -4864,8 +4860,9 @@ impl Designer1App {
                 &SvgPreviewOptions {
                     width: 1000.0,
                     height: 1000.0,
-                    show_jumps: self.show_jumps,
+                    show_jumps: self.path_view.show_jumps,
                     hoop_mm: self
+                        .path_view
                         .hoop_preset
                         .dimensions_mm()
                         .map(|(w, h)| (w as f64, h as f64)),
@@ -6098,7 +6095,7 @@ fn recent_path_label(path: &Path) -> String {
 fn stitch_scrubber(
     ui: &mut egui::Ui,
     theme: &StudioTheme,
-    design: &Design,
+    stop_color: impl Fn(usize) -> Color32,
     steps: &[ShvStep],
     visible: &mut usize,
 ) {
@@ -6154,7 +6151,7 @@ fn stitch_scrubber(
                         Pos2::new(x0, bar_rect.top()),
                         Pos2::new(x1, bar_rect.bottom()),
                     );
-                    painter.rect_filled(seg, 0.0, thread_color(design, boundary.stop_index));
+                    painter.rect_filled(seg, 0.0, stop_color(boundary.stop_index));
                 }
             }
             if *visible > 0 {
@@ -6295,6 +6292,11 @@ impl GuiSettings {
                         settings.canvas_backdrop = backdrop;
                     }
                 }
+                "cloth_color" => {
+                    if let Some(rgb) = parse_toml_string(val).and_then(|s| Rgb::parse(&s)) {
+                        settings.cloth_color = rgb;
+                    }
+                }
                 "auto_reload_folder" => {
                     if let Some(b) = parse_toml_bool(val) {
                         settings.auto_reload_folder = b;
@@ -6360,6 +6362,7 @@ impl GuiSettings {
             "canvas_backdrop = \"{}\"\n",
             self.canvas_backdrop.toml_key()
         ));
+        out.push_str(&format!("cloth_color = \"{}\"\n", self.cloth_color));
         out.push_str(&format!(
             "auto_reload_folder = {}\n",
             self.auto_reload_folder
@@ -6479,18 +6482,133 @@ fn temp_gotek_image_path(slot: u16) -> PathBuf {
     ))
 }
 
+struct PathView {
+    show_cm_grid: bool,
+    show_jumps: bool,
+    color_mode: CanvasColorMode,
+    backdrop: CanvasBackdrop,
+    hoop_preset: HoopPreset,
+    zoom: f32,
+    pan: Vec2,
+}
+
+impl Default for PathView {
+    fn default() -> Self {
+        Self {
+            show_cm_grid: true,
+            show_jumps: true,
+            color_mode: CanvasColorMode::ThreadRgb,
+            backdrop: CanvasBackdrop::LinenLight,
+            hoop_preset: HoopPreset::Standard100,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+        }
+    }
+}
+
+impl PathView {
+    fn fit(&mut self) {
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, params: &CanvasViewParams<'_>, narrow: bool) {
+        let fits_hoop = self.hoop_preset.fits_design(params.stats);
+        let hoop_text = if self.hoop_preset == HoopPreset::Off {
+            "Hoop Off".to_owned()
+        } else if fits_hoop {
+            format!("{} {}", icons::CHECK, self.hoop_preset.short_label())
+        } else {
+            format!("{} >{}", icons::WARNING, self.hoop_preset.short_label())
+        };
+        let hoop_color = if self.hoop_preset == HoopPreset::Off {
+            ui.visuals().text_color()
+        } else if fits_hoop {
+            params.theme.success_fg
+        } else {
+            params.theme.error_fg
+        };
+        ui.menu_button(egui::RichText::new(hoop_text).color(hoop_color), |ui| {
+            for preset in HoopPreset::ALL {
+                if ui
+                    .selectable_label(self.hoop_preset == preset, preset.menu_label())
+                    .clicked()
+                {
+                    self.hoop_preset = preset;
+                    ui.close();
+                }
+            }
+        });
+
+        if narrow {
+            ui.menu_button("View", |ui| {
+                ui.checkbox(&mut self.show_jumps, "Jumps");
+                ui.checkbox(&mut self.show_cm_grid, "Grid");
+                ui.separator();
+                for mode in CanvasColorMode::ALL {
+                    ui.selectable_value(&mut self.color_mode, mode, mode.short_label());
+                }
+                ui.separator();
+                for option in CanvasBackdrop::ALL {
+                    ui.selectable_value(&mut self.backdrop, option, option.label());
+                }
+            });
+        } else {
+            ui.separator();
+            if ui
+                .selectable_label(self.show_jumps, "Jumps")
+                .on_hover_text("Toggle jump/trim path overlay (J)")
+                .clicked()
+            {
+                self.show_jumps = !self.show_jumps;
+            }
+            if ui
+                .selectable_label(self.show_cm_grid, "Grid")
+                .on_hover_text("Toggle 1 cm grid (G)")
+                .clicked()
+            {
+                self.show_cm_grid = !self.show_cm_grid;
+            }
+            let color_mode_options = CanvasColorMode::ALL.map(|mode| (mode, mode.short_label()));
+            segmented_pill(
+                ui,
+                params.theme,
+                "canvas_color_mode",
+                &mut self.color_mode,
+                &color_mode_options,
+            );
+
+            ui.separator();
+            for option in CanvasBackdrop::ALL {
+                let (dot_rect, dot_resp) =
+                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                if dot_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let border = if self.backdrop == option {
+                    Stroke::new(2.0_f32, params.theme.accent_fill)
+                } else {
+                    Stroke::new(1.0_f32, Color32::from_gray(130))
+                };
+                ui.painter()
+                    .circle(dot_rect.center(), 6.0, option.bg_color(), border);
+                if dot_resp.on_hover_text(option.label()).clicked() {
+                    self.backdrop = option;
+                }
+            }
+        }
+    }
+}
+
 struct CanvasViewParams<'a> {
     theme: &'a StudioTheme,
     slot_tag: &'a str,
     stats: &'a DesignStats,
     estimated_seconds: f64,
-    backdrop: CanvasBackdrop,
-    hoop_preset: HoopPreset,
-    color_mode: CanvasColorMode,
     playback_speed: PlaybackSpeed,
     solo_thread: Option<usize>,
     thread_indices: &'a [usize],
-    show_scrubber: bool,
+    stitch_steps: &'a [ShvStep],
     svg_elements: &'a [SvgElementSummary],
     selected_svg_element: Option<&'a str>,
     hovered_svg_element: Option<&'a str>,
@@ -6506,31 +6624,23 @@ struct CanvasAction {
     clicked_svg_element: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_design_path(
-    ui: &mut egui::Ui,
+    ui: &egui::Ui,
+    response: &egui::Response,
     design: &Design,
     params: &CanvasViewParams<'_>,
-    show_cm_grid: &mut bool,
-    show_jumps: &mut bool,
-    color_mode: &mut CanvasColorMode,
-    backdrop: &mut CanvasBackdrop,
-    hoop_preset: &mut HoopPreset,
-    stitch_steps: &[ShvStep],
-    visible_stitches: &mut usize,
-    stitch_playing: &mut bool,
-    zoom: &mut f32,
-    pan: &mut Vec2,
+    path: &mut PathView,
+    visible_stitches: usize,
     action: &mut CanvasAction,
 ) {
-    let desired = ui.available_size().max(Vec2::new(240.0, 240.0));
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+    let rect = response.rect;
+    let zoom = &mut path.zoom;
+    let pan = &mut path.pan;
     let painter = ui.painter_at(rect);
-    let visuals = ui.visuals().clone();
-    painter.rect_filled(rect, 8.0, params.backdrop.bg_color());
+    painter.rect_filled(rect, 8.0, path.backdrop.bg_color());
 
     let stats = params.stats;
-    let (span_x, span_y) = if let Some((hw_mm, hh_mm)) = params.hoop_preset.dimensions_mm() {
+    let (span_x, span_y) = if let Some((hw_mm, hh_mm)) = path.hoop_preset.dimensions_mm() {
         let hoop_units_x = hw_mm * 10.0;
         let hoop_units_y = hh_mm * 10.0;
         (
@@ -6547,12 +6657,12 @@ fn draw_design_path(
         .max(0.01);
     let scale = fit_scale * *zoom;
     let center = rect.center() + *pan;
-    let design_center_x = if params.hoop_preset.dimensions_mm().is_some() {
+    let design_center_x = if path.hoop_preset.dimensions_mm().is_some() {
         0.0
     } else {
         (stats.left + stats.right) as f32 / 2.0
     };
-    let design_center_y = if params.hoop_preset.dimensions_mm().is_some() {
+    let design_center_y = if path.hoop_preset.dimensions_mm().is_some() {
         0.0
     } else {
         (stats.bottom + stats.top) as f32 / 2.0
@@ -6586,8 +6696,8 @@ fn draw_design_path(
         }
     }
 
-    if *show_cm_grid {
-        let (gl, gr, gb, gt) = if let Some((hw_mm, hh_mm)) = params.hoop_preset.dimensions_mm() {
+    if path.show_cm_grid {
+        let (gl, gr, gb, gt) = if let Some((hw_mm, hh_mm)) = path.hoop_preset.dimensions_mm() {
             let half_w = (hw_mm * 5.0).round() as i32;
             let half_h = (hh_mm * 5.0).round() as i32;
             (
@@ -6599,19 +6709,19 @@ fn draw_design_path(
         } else {
             (stats.left, stats.right, stats.bottom, stats.top)
         };
-        draw_cm_grid(&painter, rect, [gl, gr, gb, gt], params.backdrop, &map);
+        draw_cm_grid(&painter, rect, [gl, gr, gb, gt], path.backdrop, &map);
     }
 
-    if let Some((hw_mm, hh_mm)) = params.hoop_preset.dimensions_mm() {
+    if let Some((hw_mm, hh_mm)) = path.hoop_preset.dimensions_mm() {
         let half_w = (hw_mm * 5.0).round() as i32;
         let half_h = (hh_mm * 5.0).round() as i32;
         let tl = map(-half_w, half_h);
         let br = map(half_w, -half_h);
         let hoop_rect = Rect::from_min_max(tl, br);
-        let fits = params.hoop_preset.fits_design(stats);
+        let fits = path.hoop_preset.fits_design(stats);
 
         // Subtle outer dimming veil so the active hoop region reads crisply
-        let veil = if params.backdrop == CanvasBackdrop::LinenLight {
+        let veil = if path.backdrop == CanvasBackdrop::LinenLight {
             Color32::from_rgba_unmultiplied(15, 23, 42, 24)
         } else {
             Color32::from_rgba_unmultiplied(6, 9, 14, 68)
@@ -6669,13 +6779,14 @@ fn draw_design_path(
         painter.text(
             hoop_rect.left_top() + Vec2::new(6.0, 4.0),
             egui::Align2::LEFT_TOP,
-            format!("{} mm", params.hoop_preset.short_label()),
+            format!("{} mm", path.hoop_preset.short_label()),
             egui::TextStyle::Small.resolve(ui.style()),
             hoop_color,
         );
     }
 
-    let visible_points = if *visible_stitches == stitch_steps.len() {
+    let stitch_steps = params.stitch_steps;
+    let visible_points = if visible_stitches == stitch_steps.len() {
         usize::MAX
     } else {
         visible_stitches
@@ -6692,11 +6803,11 @@ fn draw_design_path(
             .solo_thread
             .is_some_and(|solo| params.thread_indices.get(thread_index) != Some(&solo))
     };
-    let use_4bpp = params.color_mode == CanvasColorMode::Machine4Bpp;
-    let heatmap = params.color_mode == CanvasColorMode::LengthHeatmap;
+    let use_4bpp = path.color_mode == CanvasColorMode::Machine4Bpp;
+    let heatmap = path.color_mode == CanvasColorMode::LengthHeatmap;
     let stitch_width = (scale * 0.45).clamp(1.15, 3.6);
     let draw_needle_dots = scale >= 2.2;
-    let depth_alpha = if params.backdrop == CanvasBackdrop::LinenLight {
+    let depth_alpha = if path.backdrop == CanvasBackdrop::LinenLight {
         26
     } else {
         42
@@ -6710,7 +6821,7 @@ fn draw_design_path(
             StitchCommand::Jump | StitchCommand::Trim => {
                 let pos = map(p.x, p.y);
                 needle_pos = Some(pos);
-                if *show_jumps {
+                if path.show_jumps {
                     let jump_alpha = if thread_dimmed(thread_index) { 70 } else { 220 };
                     let jump_col = Color32::from_rgba_unmultiplied(210, 42, 42, jump_alpha);
                     if let Some(prev_pos) = prev {
@@ -6781,7 +6892,7 @@ fn draw_design_path(
         }
     }
 
-    if *visible_stitches < stitch_steps.len()
+    if visible_stitches < stitch_steps.len()
         && let Some(pos) = needle_pos
     {
         let needle_color = params.theme.accent_fill;
@@ -6877,13 +6988,44 @@ fn draw_design_path(
             let y_mm = ((center.y - pos.y) / scale + design_center_y) * 0.1;
             (x_mm, y_mm)
         });
+}
+
+fn draw_canvas(
+    ui: &mut egui::Ui,
+    embroidery: &mut embroidery::Preview,
+    design: &Design,
+    params: &CanvasViewParams<'_>,
+    path: &mut PathView,
+    visible_stitches: &mut usize,
+    stitch_playing: &mut bool,
+) -> CanvasAction {
+    let mut action = CanvasAction::default();
+    let stitch_steps = params.stitch_steps;
+    let desired = ui.available_size().max(Vec2::new(240.0, 240.0));
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+    // Size the overlays in ems so larger density settings switch layouts sooner.
+    let body_size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let width_ems = rect.width() / body_size;
+    let narrow = width_ems < 51.0;
+    let stacked = width_ems < 55.0;
+    if embroidery.enabled {
+        action.hover_mm =
+            embroidery.paint(ui, &response, design, stacked, *visible_stitches, params);
+    } else {
+        draw_design_path(
+            ui,
+            &response,
+            design,
+            params,
+            path,
+            *visible_stitches,
+            &mut action,
+        );
+    }
+    let visuals = ui.visuals().clone();
+    let stats = params.stats;
 
     // Top-right HUD toolbar pill
-    let fits_hoop = params.hoop_preset.fits_design(stats);
-    let body_size = egui::TextStyle::Body.resolve(ui.style()).size;
-    // Size the overlays in ems so larger density settings switch layouts sooner.
-    let width_ems = rect.width() / body_size;
-    let narrow = width_ems < 44.0;
     let toolbar = egui::Area::new(ui.id().with("path_view_toolbar"))
         .order(egui::Order::Middle)
         .fixed_pos(rect.right_top() + Vec2::new(-10.0, 10.0))
@@ -6891,94 +7033,36 @@ fn draw_design_path(
         .show(ui.ctx(), |ui| {
             hud_frame(params.theme, 14, Margin::symmetric(10, 5)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let hoop_text = if params.hoop_preset == HoopPreset::Off {
-                        "Hoop Off".to_owned()
-                    } else if fits_hoop {
-                        format!("{} {}", icons::CHECK, params.hoop_preset.short_label())
+                    if rect.width() < 455.0 {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().button_padding.x = 5.0;
+                    }
+                    if embroidery.enabled {
+                        embroidery.controls(ui);
                     } else {
-                        format!("{} >{}", icons::WARNING, params.hoop_preset.short_label())
-                    };
-                    let hoop_color = if params.hoop_preset == HoopPreset::Off {
-                        visuals.text_color()
-                    } else if fits_hoop {
-                        params.theme.success_fg
-                    } else {
-                        params.theme.error_fg
-                    };
-                    ui.menu_button(egui::RichText::new(hoop_text).color(hoop_color), |ui| {
-                        for preset in HoopPreset::ALL {
-                            if ui
-                                .selectable_label(*hoop_preset == preset, preset.menu_label())
-                                .clicked()
-                            {
-                                *hoop_preset = preset;
-                                ui.close();
-                            }
-                        }
-                    });
-
-                    if narrow {
-                        ui.menu_button("View", |ui| {
-                            ui.checkbox(show_jumps, "Jumps");
-                            ui.checkbox(show_cm_grid, "Grid");
-                            ui.separator();
-                            for mode in CanvasColorMode::ALL {
-                                ui.selectable_value(color_mode, mode, mode.short_label());
-                            }
-                            ui.separator();
-                            for option in CanvasBackdrop::ALL {
-                                ui.selectable_value(backdrop, option, option.label());
-                            }
-                        });
-                    } else {
-                        ui.separator();
-                        if ui
-                            .selectable_label(*show_jumps, "Jumps")
-                            .on_hover_text("Toggle jump/trim path overlay (J)")
-                            .clicked()
-                        {
-                            *show_jumps = !*show_jumps;
-                        }
-                        if ui
-                            .selectable_label(*show_cm_grid, "Grid")
-                            .on_hover_text("Toggle 1 cm grid (G)")
-                            .clicked()
-                        {
-                            *show_cm_grid = !*show_cm_grid;
-                        }
-                        let color_mode_options =
-                            CanvasColorMode::ALL.map(|mode| (mode, mode.short_label()));
-                        segmented_pill(
-                            ui,
-                            params.theme,
-                            "canvas_color_mode",
-                            color_mode,
-                            &color_mode_options,
-                        );
-
-                        ui.separator();
-                        for option in CanvasBackdrop::ALL {
-                            let (dot_rect, dot_resp) =
-                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                            if dot_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            let border = if *backdrop == option {
-                                Stroke::new(2.0_f32, params.theme.accent_fill)
-                            } else {
-                                Stroke::new(1.0_f32, Color32::from_gray(130))
-                            };
-                            ui.painter()
-                                .circle(dot_rect.center(), 6.0, option.bg_color(), border);
-                            if dot_resp.on_hover_text(option.label()).clicked() {
-                                *backdrop = option;
-                            }
+                        path.controls(ui, params, narrow);
+                    }
+                    ui.separator();
+                    if ui
+                        .button("Fit")
+                        .on_hover_text("Fit design from above (F)")
+                        .clicked()
+                    {
+                        if embroidery.enabled {
+                            embroidery.fit();
+                        } else {
+                            path.fit();
                         }
                     }
                     ui.separator();
-                    if ui.button("Fit").on_hover_text("Reset view (F)").clicked() {
-                        *zoom = 1.0;
-                        *pan = Vec2::ZERO;
+                    if segmented_pill(
+                        ui,
+                        params.theme,
+                        "canvas_dimension",
+                        &mut embroidery.enabled,
+                        &[(false, "2D"), (true, "3D")],
+                    ) {
+                        ui.ctx().request_repaint();
                     }
                 });
             });
@@ -7012,8 +7096,8 @@ fn draw_design_path(
             });
     }
 
-    let mut legend_bottom = rect.bottom() - 12.0;
-    if params.show_scrubber {
+    let legend_bottom = {
+        let stop_color = |idx| thread_color(design, idx, embroidery.enabled);
         let boundaries = color_stop_boundaries(stitch_steps);
         let total_stops = boundaries.len().max(1);
         let active_step = (*visible_stitches)
@@ -7023,7 +7107,6 @@ fn draw_design_path(
         let active_stop_idx = active_step.map_or(0, |s| s.stop_index);
         let active_kind_label = active_step.map_or("Ready", |s| s.kind.label());
 
-        let stacked = width_ems < 55.0;
         let scrubber = egui::Area::new(ui.id().with("canvas_scrubber_pill"))
             .order(egui::Order::Middle)
             .fixed_pos(Pos2::new(rect.center().x, rect.bottom() - 12.0))
@@ -7038,7 +7121,13 @@ fn draw_design_path(
                             ui.spacing_mut().button_padding.x = 5.0;
                         }
                         let before = *visible_stitches;
-                        stitch_scrubber(ui, params.theme, design, stitch_steps, visible_stitches);
+                        stitch_scrubber(
+                            ui,
+                            params.theme,
+                            stop_color,
+                            stitch_steps,
+                            visible_stitches,
+                        );
                         if *visible_stitches != before {
                             *stitch_playing = false;
                             ui.ctx().request_repaint();
@@ -7110,7 +7199,7 @@ fn draw_design_path(
                         ui.separator();
                         paint_color_dot(
                             ui,
-                            thread_color(design, active_stop_idx),
+                            stop_color(active_stop_idx),
                             Stroke::new(1.0, visuals.weak_text_color()),
                         );
                         ui.add(
@@ -7123,7 +7212,11 @@ fn draw_design_path(
                                 ))
                                 .small(),
                             )
-                            .truncate(),
+                            .wrap_mode(if stacked {
+                                egui::TextWrapMode::Truncate
+                            } else {
+                                egui::TextWrapMode::Extend
+                            }),
                         );
                         if width_ems >= 66.0 {
                             ui.label(
@@ -7142,11 +7235,11 @@ fn draw_design_path(
                     }
                 });
             });
-        legend_bottom = scrubber.response.rect.top() - 6.0;
-    }
+        scrubber.response.rect.top() - 6.0
+    };
 
     // Bottom-left heatmap legend when stitch length heatmap is active
-    if params.color_mode == CanvasColorMode::LengthHeatmap {
+    if !embroidery.enabled && path.color_mode == CanvasColorMode::LengthHeatmap {
         egui::Area::new(ui.id().with("canvas_heatmap_legend"))
             .order(egui::Order::Middle)
             .interactable(false)
@@ -7171,6 +7264,7 @@ fn draw_design_path(
                 });
             });
     }
+    action
 }
 
 fn heatmap_color(len_mm: f32, dimmed: bool) -> Color32 {
@@ -7209,7 +7303,7 @@ fn effective_canvas_thread_color(
     let base = if use_4bpp {
         mhv_preview_color(quantized_thread_index(design, thread_index))
     } else {
-        thread_color(design, thread_index)
+        thread_color(design, thread_index, false)
     };
     if dimmed {
         Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 38)
@@ -7307,11 +7401,15 @@ fn draw_dotted_line(painter: &egui::Painter, start: Pos2, end: Pos2, stroke: Str
     }
 }
 
-fn thread_color(design: &Design, index: usize) -> Color32 {
+fn thread_color(design: &Design, index: usize, apply_override: bool) -> Color32 {
     let Some(thread) = design.threads.get(index).or_else(|| design.threads.first()) else {
         return Color32::BLACK;
     };
-    let rgb = thread.effective_rgb();
+    let rgb = if apply_override && thread.has_shv_override() {
+        thread.shv_color().rgb
+    } else {
+        thread.effective_rgb()
+    };
     Color32::from_rgb(rgb.r, rgb.g, rgb.b)
 }
 
@@ -7502,6 +7600,102 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn preview_shortcuts_preserve_path_view_and_playback() {
+        let mut app = Designer1App::default();
+        app.rebuild_from_design(sample_design("Preview", 50))
+            .unwrap();
+        app.path_view.zoom = 2.0;
+        let ctx = egui::Context::default();
+        let key = |app: &mut Designer1App, key| {
+            let events = [true, false].map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events: events.into(),
+                    ..Default::default()
+                },
+                |_| app.handle_keyboard_shortcuts(&ctx),
+            );
+        };
+        key(&mut app, Key::V);
+        assert!(app.embroidery.enabled);
+        key(&mut app, Key::F);
+        assert_eq!(app.path_view.zoom, 2.0);
+        key(&mut app, Key::ArrowLeft);
+        key(&mut app, Key::V);
+        assert!(!app.embroidery.enabled);
+        assert_eq!(app.visible_stitches, app.stitch_steps.len() - 1);
+        key(&mut app, Key::V);
+        key(&mut app, Key::H);
+        assert!(!app.embroidery.enabled);
+        assert_eq!(app.path_view.color_mode, CanvasColorMode::Machine4Bpp);
+    }
+
+    #[test]
+    fn preview_renders_and_releases_resized_textures_when_wgpu_is_available() {
+        use eframe::{egui_wgpu, wgpu};
+        let gpu = match pollster::block_on(egui_wgpu::RenderState::create(
+            &Default::default(),
+            &wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+            Default::default(),
+        )) {
+            Ok(gpu) => gpu,
+            Err(egui_wgpu::WgpuError::RequestAdapterError(err)) => {
+                eprintln!("Skipping GPU preview test because no adapter is available ({err})");
+                return;
+            }
+            Err(err) => panic!("{err}"),
+        };
+        let adapter = gpu.adapter.get_info();
+        eprintln!("Testing {} on {:?}", adapter.name, adapter.backend);
+        let ctx = egui::Context::default();
+        let mut app = Designer1App::default();
+        app.embroidery.gpu = Some(gpu.clone());
+        app.embroidery.enabled = true;
+        let theme = StudioTheme::for_mode(app.dark_mode);
+        let paint = |app: &mut Designer1App, width| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 480.0))),
+                ..Default::default()
+            };
+            let frame = ctx.run_ui(input, |ui| app.show_central_canvas(ui, &theme));
+            let meshes = ctx.tessellate(frame.shapes, frame.pixels_per_point);
+            meshes
+                .iter()
+                .find_map(|job| match &job.primitive {
+                    egui::epaint::Primitive::Mesh(mesh)
+                        if matches!(mesh.texture_id, egui::TextureId::User(_)) =>
+                    {
+                        Some(mesh.texture_id)
+                    }
+                    _ => None,
+                })
+                .expect("a native embroidery texture")
+        };
+        app.rebuild_from_design(sample_design("Small", 50)).unwrap();
+        let original = paint(&mut app, 640.0);
+        app.set_visible_stitches_manual(0);
+        assert_eq!(paint(&mut app, 640.0), original);
+        app.rebuild_from_design(sample_design("Large", 750))
+            .unwrap();
+        let resized = paint(&mut app, 760.0);
+        assert_ne!(original, resized);
+        assert!(gpu.renderer.read().texture(&original).is_none());
+        assert!(gpu.renderer.read().texture(&resized).is_some());
+        drop(app);
+        assert!(gpu.renderer.read().texture(&resized).is_none());
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
     }
 
     #[test]
@@ -7711,20 +7905,20 @@ mod tests {
         };
 
         app.select_disk_design(0);
-        assert_eq!(app.hoop_preset, HoopPreset::Standard100);
+        assert_eq!(app.path_view.hoop_preset, HoopPreset::Standard100);
 
         app.select_disk_design(1);
-        assert_eq!(app.hoop_preset, HoopPreset::Large150x240);
+        assert_eq!(app.path_view.hoop_preset, HoopPreset::Large150x240);
 
         // Re-selecting the same design (e.g. during rebuild) preserves manual hoop overrides.
-        app.hoop_preset = HoopPreset::Mega150x360;
+        app.path_view.hoop_preset = HoopPreset::Mega150x360;
         app.select_disk_design(1);
-        assert_eq!(app.hoop_preset, HoopPreset::Mega150x360);
+        assert_eq!(app.path_view.hoop_preset, HoopPreset::Mega150x360);
 
         // Explicitly turning the hoop overlay off stays off when switching designs.
-        app.hoop_preset = HoopPreset::Off;
+        app.path_view.hoop_preset = HoopPreset::Off;
         app.select_disk_design(0);
-        assert_eq!(app.hoop_preset, HoopPreset::Off);
+        assert_eq!(app.path_view.hoop_preset, HoopPreset::Off);
     }
 
     #[test]
@@ -7753,6 +7947,7 @@ mod tests {
             density: Density::Compact,
             dark_mode: false,
             canvas_backdrop: CanvasBackdrop::DarkSlate,
+            cloth_color: Rgb::new(32, 58, 96),
             auto_reload_folder: true,
             live_watch: false,
             playback_speed: PlaybackSpeed::Fast4x,
@@ -7780,6 +7975,7 @@ mod tests {
             density: Density::Compact,
             dark_mode: false,
             canvas_backdrop: CanvasBackdrop::MachineAmber,
+            cloth_color: Rgb::new(182, 6, 93),
             auto_reload_folder: true,
             live_watch: false,
             playback_speed: PlaybackSpeed::Fast2x,
@@ -7796,6 +7992,7 @@ mod tests {
         assert_eq!(updated.density, Density::Compact);
         assert!(!updated.dark_mode);
         assert_eq!(updated.canvas_backdrop, CanvasBackdrop::MachineAmber);
+        assert_eq!(updated.cloth_color, full.cloth_color);
         assert!(updated.auto_reload_folder);
         assert!(!updated.live_watch);
         assert_eq!(updated.playback_speed, PlaybackSpeed::Fast2x);
@@ -7919,7 +8116,9 @@ mod tests {
                     {
                         assert!(!toolbar.intersects(mem.area_rect(badge).unwrap()));
                     }
-                    if app.canvas_color_mode == CanvasColorMode::LengthHeatmap {
+                    if !app.embroidery.enabled
+                        && app.path_view.color_mode == CanvasColorMode::LengthHeatmap
+                    {
                         assert!(area("canvas_heatmap_legend").bottom() < scrubber.top());
                     }
                 });
@@ -7997,12 +8196,12 @@ mod tests {
 
         app.dark_mode = true;
         app.apply_visuals(&ctx);
-        app.canvas_color_mode = CanvasColorMode::ThreadRgb;
+        app.path_view.color_mode = CanvasColorMode::ThreadRgb;
         let _ = ctx.run_ui(raw.clone(), |ui| app.show_app_ui(ui));
 
         app.dark_mode = false;
         app.apply_visuals(&ctx);
-        app.canvas_color_mode = CanvasColorMode::LengthHeatmap;
+        app.path_view.color_mode = CanvasColorMode::LengthHeatmap;
         let _ = ctx.run_ui(raw.clone(), |ui| app.show_app_ui(ui));
 
         app.remap_thread_shv_color(0, Some(5));
@@ -8017,6 +8216,9 @@ mod tests {
         assert_eq!(app.visible_stitches, before);
 
         check_narrow_layout(&mut app);
+        app.embroidery.enabled = true;
+        check_narrow_layout(&mut app);
+        app.embroidery.enabled = false;
         app.inspector_tab = InspectorTab::Gotek;
         app.gotek_device_path = bank_path.display().to_string();
         app.gotek_slot = 1;
