@@ -175,10 +175,18 @@ pub fn apply_studio_visuals(ctx: &egui::Context, dark_mode: bool, density: Densi
 
     ctx.set_visuals(visuals);
     ctx.global_style_mut(|style| {
-        for text_style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+        style.interaction.selectable_labels = false;
+        for text_style in [
+            egui::TextStyle::Body,
+            egui::TextStyle::Button,
+            egui::TextStyle::Monospace,
+        ] {
             if let Some(font) = style.text_styles.get_mut(&text_style) {
                 font.size = font_size;
             }
+        }
+        if let Some(font) = style.text_styles.get_mut(&egui::TextStyle::Small) {
+            font.size = (font_size - 2.0).max(12.0);
         }
         style.spacing.interact_size.y = height;
         style.spacing.button_padding = padding;
