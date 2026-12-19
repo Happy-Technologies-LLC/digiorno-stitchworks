@@ -8,10 +8,10 @@ use egui::{Pos2, Rect, Vec2, pos2};
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct Stitch {
-    ends: [f32; 4],
-    lift: [f32; 3],
-    color: [u8; 4],
-    source_thread: u32,
+    pub(super) ends: [f32; 4],
+    pub(super) lift: [f32; 3],
+    pub(super) color: [u8; 4],
+    pub(super) source_thread: u32,
 }
 
 pub(super) struct Scene {

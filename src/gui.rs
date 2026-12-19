@@ -7639,8 +7639,7 @@ mod tests {
         assert_eq!(app.path_view.color_mode, CanvasColorMode::Machine4Bpp);
     }
 
-    #[test]
-    fn preview_renders_and_releases_resized_textures_when_wgpu_is_available() {
+    pub(super) fn preview_gpu() -> Option<eframe::egui_wgpu::RenderState> {
         use eframe::{egui_wgpu, wgpu};
         let gpu = match pollster::block_on(egui_wgpu::RenderState::create(
             &Default::default(),
@@ -7651,12 +7650,19 @@ mod tests {
             Ok(gpu) => gpu,
             Err(egui_wgpu::WgpuError::RequestAdapterError(err)) => {
                 eprintln!("Skipping GPU preview test because no adapter is available ({err})");
-                return;
+                return None;
             }
             Err(err) => panic!("{err}"),
         };
         let adapter = gpu.adapter.get_info();
         eprintln!("Testing {} on {:?}", adapter.name, adapter.backend);
+        Some(gpu)
+    }
+
+    #[test]
+    fn preview_renders_and_releases_resized_textures_when_wgpu_is_available() {
+        use eframe::wgpu;
+        let Some(gpu) = preview_gpu() else { return };
         let ctx = egui::Context::default();
         let mut app = Designer1App::default();
         app.embroidery.gpu = Some(gpu.clone());

@@ -1,4 +1,4 @@
-//! Render into a regular egui texture so the canvas gets its own depth buffer,
+//! Render into a regular egui texture so the canvas gets its own
 //! clipping and antialiasing without changing the rest of the application's UI.
 use super::{
     View,
@@ -11,10 +11,8 @@ use eframe::{
 use egui::{Rect, TextureId, Vec2};
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-// The GLSL backend cannot textureLoad a depth texture. Store the winning
-// fragment's height separately for the contact shadow pass on all backends.
+// The contact shadow pass samples the visible thread height in millimetres.
 const HEIGHT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
 struct Geometry {
     bounds: Rect,
@@ -95,14 +93,13 @@ impl Renderer {
                         buffers,
                         compilation_options: Default::default(),
                     },
-                    primitive: Default::default(),
-                    depth_stencil: (!shadows).then_some(wgpu::DepthStencilState {
-                        format: DEPTH,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
+                    // The tubes wind outwards. Only draw their visible faces so
+                    // the back of a tube cannot paint over its own highlights.
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode: Some(wgpu::Face::Back),
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
@@ -210,14 +207,6 @@ impl Renderer {
                         wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     )),
                 ],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &target.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.bindings, &[]);
@@ -233,6 +222,8 @@ impl Renderer {
                 } else {
                     0..self.coarse_start
                 };
+                // Instances are in sewing order. Let later stitches cover
+                // earlier ones even where their estimated heights intersect.
                 pass.draw_indexed(range, 0, 0..count);
             }
         }
@@ -298,7 +289,6 @@ struct Target {
     id: TextureId,
     size: [u32; 2],
     color: wgpu::TextureView,
-    depth: wgpu::TextureView,
     height: wgpu::TextureView,
     shadow_inputs: wgpu::BindGroup,
 }
@@ -328,9 +318,12 @@ impl Target {
                 })
                 .create_view(&Default::default())
         };
-        let color = make_view(COLOR, wgpu::TextureUsages::TEXTURE_BINDING);
+        let mut color_usage = wgpu::TextureUsages::TEXTURE_BINDING;
+        if cfg!(test) {
+            color_usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        let color = make_view(COLOR, color_usage);
         let height = make_view(HEIGHT, wgpu::TextureUsages::TEXTURE_BINDING);
-        let depth = make_view(DEPTH, wgpu::TextureUsages::empty());
         let shadow_inputs = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Contact shadows"),
             layout: &shadows.get_bind_group_layout(0),
@@ -355,7 +348,6 @@ impl Target {
             id,
             size,
             color,
-            depth,
             height,
             shadow_inputs,
         }
@@ -366,4 +358,81 @@ impl Drop for Target {
     fn drop(&mut self) {
         self.gpu.renderer.write().free_texture(&self.id);
     }
+}
+
+#[test]
+fn later_fill_covers_higher_underlay_only_at_the_crossing() {
+    let Some(gpu) = super::super::tests::preview_gpu() else {
+        return;
+    };
+    let mut renderer = Renderer::new(&gpu);
+    renderer.prepare(&gpu, || Scene {
+        bounds: Rect::from_center_size(Default::default(), Vec2::splat(2.0)),
+        counts: vec![0, 1, 2],
+        stitches: vec![
+            Stitch {
+                ends: [-1.0, 0.0, 1.0, 0.0],
+                lift: [0.3; 3],
+                color: [255, 0, 0, 255],
+                source_thread: 0,
+            },
+            Stitch {
+                ends: [0.0, -1.0, 0.0, 1.0],
+                lift: [0.0; 3],
+                color: [0, 0, 255, 255],
+                source_thread: 1,
+            },
+        ],
+    });
+    let view = View {
+        focus: [0.0; 2],
+        half_extent: [1.0; 2],
+        right: [1.0, 0.0],
+        tilt: [0.0, 1.0],
+        cloth: [0.5; 3],
+        radius: 0.18,
+        light: [0.8, 0.0, 0.6],
+        solo: u32::MAX,
+    };
+    renderer.draw(&gpu, Vec2::splat(32.0), view, 2);
+    // Read the central row of the supersampled canvas.
+    let target = renderer.target.as_ref().unwrap();
+    let [width, height] = target.size;
+    let row = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(width) * 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut src = target.color.texture().as_image_copy();
+    src.origin.y = height / 2;
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        src,
+        wgpu::TexelCopyBufferInfo {
+            buffer: &row,
+            layout: Default::default(),
+        },
+        wgpu::Extent3d {
+            width,
+            ..Default::default()
+        },
+    );
+    gpu.queue.submit([encoder.finish()]);
+    row.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let pixels = row.slice(..).get_mapped_range();
+    let pixel = |x: u32| &pixels[x as usize * 4..][..4];
+    let exposed = pixel(width / 4);
+    let covered = pixel(width / 2);
+    assert!(
+        exposed[0] > exposed[2],
+        "expected red underlay, got {exposed:?}"
+    );
+    assert!(
+        covered[2] > covered[0],
+        "expected blue fill, got {covered:?}"
+    );
 }

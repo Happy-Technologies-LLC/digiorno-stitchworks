@@ -1,7 +1,5 @@
 // Orthographic macro view of the upper side of a piece of embroidery.
 // The canvas texture is gamma encoded, as expected by egui.
-const CLOTH_DEPTH = 0.8;
-const DEPTH_SCALE = 0.65;
 
 struct View {
     focus: vec2f,
@@ -23,9 +21,9 @@ fn project(p: vec3f) -> vec4f {
     let d = p.xy - view.focus;
     let xy = vec2f(dot(d, view.right),
         dot(d, perpendicular(view.right)) * view.tilt.y + p.z * view.tilt.x);
-    // Along any ray from above, height orders the fragments exactly. This
-    // keeps precision at crossings independent of the zoom and design size.
-    return vec4f(xy / view.half_extent, CLOTH_DEPTH - DEPTH_SCALE * p.z, 1.0);
+    // Put the near clipping plane at the cloth. Negative heights disappear
+    // into needle holes. Above the cloth, retain height for contact shadows.
+    return vec4f(xy / view.half_extent, p.z, 1.0);
 }
 
 fn hash(p: vec2f) -> f32 {
@@ -52,7 +50,7 @@ fn cloth_vertex(@builtin(vertex_index) index: u32) -> Cloth {
     let corner = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3))[index];
     let d = corner * view.half_extent;
     let world = view.focus + d.x * view.right + d.y * perpendicular(view.right) / view.tilt.y;
-    return Cloth(vec4f(corner, CLOTH_DEPTH, 1.0), world, corner);
+    return Cloth(vec4f(corner, 0.0, 1.0), world, corner);
 }
 
 struct Surface {
@@ -220,5 +218,5 @@ fn thread_color(in: Thread) -> Surface {
     let body = base * (0.69 + 0.41 * diffuse + fibers - 0.17 * rim);
     let gloss = mix(vec3f(1.0), base, 0.40) * (sheen + 0.055 * rim + 0.06 * fibers);
     let ao = mix(0.47, 1.0, in.exposure) * (0.74 + 0.26 * max(normal.z, 0.0));
-    return Surface(vec4f((body + gloss) * ao, 1.0), (CLOTH_DEPTH - in.position.z) / DEPTH_SCALE);
+    return Surface(vec4f((body + gloss) * ao, 1.0), in.position.z);
 }
