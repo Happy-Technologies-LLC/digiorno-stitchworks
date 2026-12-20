@@ -1,4 +1,6 @@
 mod embroidery;
+#[cfg(target_os = "linux")]
+mod resize;
 
 use crate::color::{Rgb, SHV_PALETTE};
 use crate::disk::{
@@ -446,7 +448,12 @@ pub fn run_with_path(initial_path: Option<PathBuf>) -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    #[cfg(not(target_os = "linux"))]
+    use eframe::run_native;
+    #[cfg(target_os = "linux")]
+    use resize::run_native;
+
+    run_native(
         "Designer 1 Studio",
         options,
         Box::new(move |cc| {

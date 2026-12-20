@@ -29,6 +29,9 @@ flate2 = "1.0"
 tar = "0.4"
 zip = { version = "2.4", default-features = false, features = ["deflate-flate2", "flate2"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30.13", default-features = false }
+
 [target.'cfg(not(windows))'.dependencies]
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 
