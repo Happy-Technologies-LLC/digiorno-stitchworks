@@ -159,13 +159,36 @@ impl Preview {
             light: [light.x * 0.8, light.y * 0.8, 0.6],
             solo: params.solo_thread.map_or(u32::MAX, |i| i as u32),
         };
-        let size = rect.size() * ui.ctx().pixels_per_point();
-        let id = renderer.draw(gpu, size, view, visible);
-        egui::Image::new((id, rect.size()))
-            .corner_radius(8)
-            .paint_at(ui, rect);
         let right = self.camera.right();
         let up = vec2(-right.y, right.x);
+        if params.resizing
+            && let Some((id, old)) = renderer.cached_frame(view, visible)
+        {
+            // Keep the cached image aligned with the live route handles, even
+            // when the playback controls switch between one and two rows.
+            let scale = fit * self.camera.zoom;
+            let delta = egui::Pos2::from(old.focus) - focus;
+            let offset = vec2(delta.dot(right), -delta.dot(up) * cos) * scale;
+            let size = Vec2::from(old.half_extent) * (2.0 * scale);
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(
+                rect,
+                8.0,
+                egui::Color32::from_rgb(self.cloth.r, self.cloth.g, self.cloth.b),
+            );
+            painter.image(
+                id,
+                Rect::from_center_size(rect.center() + offset, size),
+                Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            let size = rect.size() * ui.ctx().pixels_per_point();
+            let id = renderer.draw(gpu, size, view, visible);
+            egui::Image::new((id, rect.size()))
+                .corner_radius(8)
+                .paint_at(ui, rect);
+        }
         super::draw_route_handles(
             ui,
             response,

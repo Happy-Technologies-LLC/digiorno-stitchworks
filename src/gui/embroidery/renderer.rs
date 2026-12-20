@@ -187,6 +187,17 @@ impl Renderer {
             .bounds
     }
 
+    pub fn cached_frame(&self, view: View, visible: usize) -> Option<(TextureId, View)> {
+        let (old, count) = self.last_frame?;
+        let same_content =
+            old == View {
+                focus: old.focus,
+                half_extent: old.half_extent,
+                ..view
+            } && self.geometry.as_ref()?.counts[visible] == count;
+        same_content.then_some((self.target.as_ref()?.id, old))
+    }
+
     pub fn draw(
         &mut self,
         gpu: &RenderState,

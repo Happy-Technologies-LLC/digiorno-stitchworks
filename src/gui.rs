@@ -17,14 +17,15 @@ use crate::gui_theme::{
 };
 use crate::inkstitch::LoadOptions;
 use crate::model::{
-    Design, DesignStats, InputYAxis, PreflightSeverity, SignatureMode, StitchCommand, Thread,
+    Design, DesignPreflight, DesignStats, InputYAxis, PreflightSeverity, SignatureMode,
+    StitchCommand, StitchMetrics, Thread,
 };
 use crate::preview::{
     DESIGNER1_PALETTE, SvgPreviewOptions, quantized_thread_index, render_design_svg,
     render_sew_out_sheet_svg,
 };
 use crate::shv::{
-    ShvOptions, ShvReadbackReport, ShvStep, ShvStepKind, build_shv_with_threads,
+    ColorStopBoundary, ShvOptions, ShvReadbackReport, ShvStep, ShvStepKind, build_shv_with_threads,
     color_stop_boundaries, decode_stitch_path, parse_generated_shv, validate_generated_shv,
 };
 use crate::svg::{
@@ -456,6 +457,37 @@ pub fn run_with_path(initial_path: Option<PathBuf>) -> eframe::Result {
     )
 }
 
+#[derive(Default)]
+struct CanvasResize {
+    size: Option<Vec2>,
+    settle_at: f64,
+}
+
+impl CanvasResize {
+    fn active(&mut self, ui: &egui::Ui) -> bool {
+        let now = ui.input(|i| i.time);
+        let size = ui.available_size();
+        if self.size.replace(size).is_some_and(|old| old != size) {
+            self.settle_at = now + 0.10;
+        }
+        if now < self.settle_at {
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(self.settle_at - now));
+            return true;
+        }
+        false
+    }
+}
+
+struct Canvas {
+    resize: CanvasResize,
+    design: Design,
+    stats: DesignStats,
+    metrics: StitchMetrics,
+    preflight: DesignPreflight,
+    boundaries: Vec<ColorStopBoundary>,
+}
+
 struct Designer1App {
     input_path: Option<PathBuf>,
     loaded_shv_path: Option<PathBuf>,
@@ -479,7 +511,7 @@ struct Designer1App {
     solo_thread: Option<usize>,
     stitch_scrub_pct: f64,
     stitch_steps: Vec<ShvStep>,
-    canvas_design: Option<Design>,
+    canvas: Option<Canvas>,
     canvas_thread_indices: Vec<usize>,
     visible_stitches: usize,
     stitch_playing: bool,
@@ -565,7 +597,7 @@ impl Default for Designer1App {
             solo_thread: None,
             stitch_scrub_pct: 100.0,
             stitch_steps: Vec::new(),
-            canvas_design: None,
+            canvas: None,
             canvas_thread_indices: Vec::new(),
             visible_stitches: 0,
             stitch_playing: false,
@@ -2021,12 +2053,13 @@ impl Designer1App {
     }
 
     fn show_design_identity_and_threads_card(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
-        let Some(design) = self.design.clone() else {
+        let (Some(design), Some(canvas)) = (&self.design, &self.canvas) else {
             return;
         };
-        let stats = design.stats();
+        let stats = &canvas.stats;
         let slot_badge = self.active_slot_badge();
-        let boundaries = color_stop_boundaries(&self.stitch_steps);
+        let boundaries = &canvas.boundaries;
+        let mut name_changed = false;
 
         let mut pending_remap: Option<(usize, Option<u8>)> = None;
         let mut pending_reset_all = false;
@@ -2048,13 +2081,11 @@ impl Designer1App {
                         .char_limit(SHV_NAME_MAX_BYTES)
                         .hint_text("Design name"),
                 );
-                if name_resp.changed() {
-                    self.apply_name_override_change();
-                }
+                name_changed = name_resp.changed();
             });
 
             ui.add_space(5.0);
-            let metrics = design.stitch_metrics();
+            let metrics = &canvas.metrics;
             ui.label(
                 egui::RichText::new(format!(
                     "{} × {} mm · {} stitches · {} jumps",
@@ -2122,7 +2153,7 @@ impl Designer1App {
                 let is_overridden = thread.has_shv_override();
                 let rgb = thread.effective_rgb();
                 let source_color = Color32::from_rgb(rgb.r, rgb.g, rgb.b);
-                let q_color = mhv_preview_color(quantized_thread_index(&design, idx));
+                let q_color = mhv_preview_color(quantized_thread_index(design, idx));
                 let stop = metrics.stops.get(idx);
                 let count = stop.map_or(0, |s| s.stitches);
                 let is_solo = self.solo_thread == Some(idx);
@@ -2298,6 +2329,9 @@ impl Designer1App {
             }
         });
 
+        if name_changed {
+            self.apply_name_override_change();
+        }
         if pending_reset_all {
             self.reset_all_thread_overrides();
         } else if let Some((idx, shv_idx)) = pending_remap {
@@ -2309,11 +2343,11 @@ impl Designer1App {
     }
 
     fn show_preflight_card(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
-        let Some(design) = &self.design else {
+        let Some(canvas) = &self.canvas else {
             return;
         };
-        let preflight = design.preflight();
-        let metrics = design.stitch_metrics();
+        let preflight = &canvas.preflight;
+        let metrics = &canvas.metrics;
 
         let err_count = preflight
             .issues
@@ -3968,20 +4002,20 @@ impl Designer1App {
     }
 
     fn show_central_canvas(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
-        if let (Some(design), Some(canvas_design)) = (&self.design, &self.canvas_design) {
-            let stats = design.stats();
-            let estimated_seconds = design.stitch_metrics().total_seconds;
-            let slot_tag = self.active_slot_badge();
+        let slot_tag = self.active_slot_badge();
+        if let Some(canvas) = &mut self.canvas {
             let svg_elements = self
                 .svg_report
                 .as_ref()
                 .map(|r| r.elements.as_slice())
                 .unwrap_or(&[]);
             let canvas_state = CanvasViewParams {
+                resizing: canvas.resize.active(ui),
                 theme,
                 slot_tag: &slot_tag,
-                stats: &stats,
-                estimated_seconds,
+                stats: &canvas.stats,
+                boundaries: &canvas.boundaries,
+                estimated_seconds: canvas.metrics.total_seconds,
                 playback_speed: self.playback_speed,
                 solo_thread: self.solo_thread,
                 thread_indices: &self.canvas_thread_indices,
@@ -3999,7 +4033,7 @@ impl Designer1App {
             let action = draw_canvas(
                 ui,
                 &mut self.embroidery,
-                canvas_design,
+                &canvas.design,
                 &canvas_state,
                 &mut self.path_view,
                 &mut self.visible_stitches,
@@ -4261,7 +4295,12 @@ impl Designer1App {
                 self.disk_designs.clear();
                 self.selected_disk_index = None;
                 self.name_override = design.name.clone();
-                self.set_canvas(design.clone(), steps, (0..design.threads.len()).collect());
+                self.set_canvas(
+                    &design,
+                    design.clone(),
+                    steps,
+                    (0..design.threads.len()).collect(),
+                );
                 self.embroidery.new_design();
                 self.design = Some(design);
                 self.shv_bytes = Some(bytes);
@@ -4337,7 +4376,12 @@ impl Designer1App {
         self.folder_changed_on_disk = false;
         self.gotek_preview_source = Some((slot, entry.path.clone()));
         self.name_override = design.name.clone();
-        self.set_canvas(design.clone(), steps, (0..design.threads.len()).collect());
+        self.set_canvas(
+            &design,
+            design.clone(),
+            steps,
+            (0..design.threads.len()).collect(),
+        );
         self.embroidery.new_design();
         self.design = Some(design);
         self.shv_bytes = Some(bytes);
@@ -4449,7 +4493,7 @@ impl Designer1App {
         self.disk_designs.clear();
         self.selected_disk_index = None;
         self.design = None;
-        self.canvas_design = None;
+        self.canvas = None;
         self.embroidery.invalidate();
         self.shv_bytes = None;
         self.report = None;
@@ -4557,7 +4601,7 @@ impl Designer1App {
                     self.error = Some(err.to_string());
                     self.status = "Rebuild failed.".to_owned();
                     self.design = None;
-                    self.canvas_design = None;
+                    self.canvas = None;
                     self.embroidery.invalidate();
                     self.shv_bytes = None;
                     self.report = None;
@@ -4878,9 +4922,23 @@ impl Designer1App {
         Ok(())
     }
 
-    fn set_canvas(&mut self, design: Design, steps: Vec<ShvStep>, thread_indices: Vec<usize>) {
+    fn set_canvas(
+        &mut self,
+        source: &Design,
+        design: Design,
+        steps: Vec<ShvStep>,
+        thread_indices: Vec<usize>,
+    ) {
         self.embroidery.invalidate();
-        self.canvas_design = Some(design);
+        // The inspector describes the source, while playback follows the encoded path.
+        self.canvas = Some(Canvas {
+            resize: CanvasResize::default(),
+            design,
+            stats: source.stats(),
+            metrics: source.stitch_metrics(),
+            preflight: source.preflight(),
+            boundaries: color_stop_boundaries(&steps),
+        });
         self.canvas_thread_indices = thread_indices;
         self.visible_stitches = steps.len();
         self.stitch_steps = steps;
@@ -4906,7 +4964,7 @@ impl Designer1App {
                 *thread = source.clone();
             }
         }
-        self.set_canvas(canvas_design, steps, thread_indices);
+        self.set_canvas(&design, canvas_design, steps, thread_indices);
         self.design = Some(design);
         self.shv_bytes = Some(shv);
         self.report = Some(report);
@@ -6216,13 +6274,13 @@ fn stitch_scrubber(
     theme: &StudioTheme,
     stop_color: impl Fn(usize) -> Color32,
     steps: &[ShvStep],
+    boundaries: &[ColorStopBoundary],
     visible: &mut usize,
 ) {
     let total = steps.len();
     if total == 0 {
         return;
     }
-    let boundaries = color_stop_boundaries(steps);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         if ui
@@ -6260,7 +6318,7 @@ fn stitch_scrubber(
             let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 5.0), Sense::hover());
             let painter = ui.painter();
             painter.rect_filled(bar_rect, 2.5, theme.card_stroke);
-            for boundary in &boundaries {
+            for boundary in boundaries {
                 let start_t = boundary.start_step as f32 / total as f32;
                 let end_t = (boundary.end_step + 1) as f32 / total as f32;
                 let x0 = egui::lerp(bar_rect.left()..=bar_rect.right(), start_t);
@@ -6720,9 +6778,11 @@ impl PathView {
 }
 
 struct CanvasViewParams<'a> {
+    resizing: bool,
     theme: &'a StudioTheme,
     slot_tag: &'a str,
     stats: &'a DesignStats,
+    boundaries: &'a [ColorStopBoundary],
     estimated_seconds: f64,
     playback_speed: PlaybackSpeed,
     solo_thread: Option<usize>,
@@ -7127,6 +7187,15 @@ fn draw_design_path(
     let mut current_color =
         effective_canvas_thread_color(design, thread_index, use_4bpp, thread_dimmed(thread_index));
 
+    // During resize, batch flat stitches into one mesh. The settled frame
+    // restores antialiasing, shadows and needle dots.
+    let mut batch = params.resizing.then(|| {
+        let count = visible_points.min(design.points.len());
+        let mut mesh = egui::Mesh::default();
+        mesh.reserve_vertices(4 * count);
+        mesh.reserve_triangles(2 * count);
+        mesh
+    });
     for p in design.points.iter().take(visible_points) {
         match &p.command {
             StitchCommand::End => break,
@@ -7156,7 +7225,15 @@ fn draw_design_path(
                 } else {
                     current_color
                 };
-                if let Some(prev_pos) = prev {
+                if let (Some(mesh), Some(start)) = (&mut batch, prev) {
+                    let normal = (pos - start).normalized().rot90() * (0.5 * stitch_width);
+                    let base = mesh.vertices.len() as u32;
+                    for corner in [start - normal, start + normal, pos + normal, pos - normal] {
+                        mesh.colored_vertex(corner, seg_color);
+                    }
+                    mesh.add_triangle(base, base + 1, base + 2);
+                    mesh.add_triangle(base, base + 2, base + 3);
+                } else if let Some(prev_pos) = prev {
                     if !dimmed && stitch_width >= 1.5 {
                         painter.line_segment(
                             [prev_pos + Vec2::new(0.0, 0.7), pos + Vec2::new(0.0, 0.7)],
@@ -7170,7 +7247,7 @@ fn draw_design_path(
                 } else {
                     painter.circle_filled(pos, (stitch_width * 0.9).max(1.5), seg_color);
                 }
-                if draw_needle_dots && !dimmed {
+                if batch.is_none() && draw_needle_dots && !dimmed {
                     let dot_alpha = 180;
                     painter.circle_filled(
                         pos,
@@ -7202,6 +7279,10 @@ fn draw_design_path(
                 prev_logic = None;
             }
         }
+    }
+
+    if let Some(mesh) = batch {
+        painter.add(mesh);
     }
 
     if visible_stitches < stitch_steps.len()
@@ -7398,8 +7479,7 @@ fn draw_canvas(
 
     let legend_bottom = {
         let stop_color = |idx| thread_color(design, idx, embroidery.enabled);
-        let boundaries = color_stop_boundaries(stitch_steps);
-        let total_stops = boundaries.len().max(1);
+        let total_stops = params.boundaries.len().max(1);
         let active_step = (*visible_stitches)
             .checked_sub(1)
             .and_then(|idx| stitch_steps.get(idx))
@@ -7426,6 +7506,7 @@ fn draw_canvas(
                             params.theme,
                             stop_color,
                             stitch_steps,
+                            params.boundaries,
                             visible_stitches,
                         );
                         if *visible_stitches != before {
@@ -7873,6 +7954,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn canvas_resize_waits_for_the_last_size_change() {
+        let ctx = egui::Context::default();
+        let mut resize = CanvasResize::default();
+        let mut active = |width, time| {
+            let mut active = false;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 480.0))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| active = resize.active(ui),
+            );
+            active
+        };
+        assert!(!active(640.0, 0.0));
+        assert!(active(650.0, 0.01));
+        assert!(active(660.0, 0.08));
+        assert!(active(660.0, 0.12));
+        assert!(!active(660.0, 0.20));
+    }
+
     fn sample_design(name: &str, max_abs_coord: i32) -> Design {
         Design {
             name: name.to_owned(),
@@ -7968,8 +8072,9 @@ mod tests {
         app.embroidery.gpu = Some(gpu.clone());
         app.embroidery.enabled = true;
         let theme = StudioTheme::for_mode(app.dark_mode);
-        let paint = |app: &mut Designer1App, width| {
+        let paint = |app: &mut Designer1App, width, time| {
             let input = egui::RawInput {
+                time: Some(time),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 480.0))),
                 ..Default::default()
             };
@@ -7988,14 +8093,19 @@ mod tests {
                 .expect("a native embroidery texture")
         };
         app.rebuild_from_design(sample_design("Small", 50)).unwrap();
-        let original = paint(&mut app, 640.0);
+        let original = paint(&mut app, 640.0, 0.0);
+        assert_eq!(paint(&mut app, 680.0, 0.02), original);
+        assert_eq!(paint(&mut app, 720.0, 0.04), original);
+        let settled = paint(&mut app, 720.0, 0.20);
+        assert_ne!(settled, original);
+        assert!(gpu.renderer.read().texture(&original).is_none());
         app.set_visible_stitches_manual(0);
-        assert_eq!(paint(&mut app, 640.0), original);
+        assert_eq!(paint(&mut app, 720.0, 0.21), settled);
         app.rebuild_from_design(sample_design("Large", 750))
             .unwrap();
-        let resized = paint(&mut app, 760.0);
-        assert_ne!(original, resized);
-        assert!(gpu.renderer.read().texture(&original).is_none());
+        let resized = paint(&mut app, 760.0, 0.22);
+        assert_ne!(settled, resized);
+        assert!(gpu.renderer.read().texture(&settled).is_none());
         assert!(gpu.renderer.read().texture(&resized).is_some());
         drop(app);
         assert!(gpu.renderer.read().texture(&resized).is_none());
