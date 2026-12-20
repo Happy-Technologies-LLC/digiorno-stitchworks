@@ -119,7 +119,8 @@ impl Preview {
         stacked: bool,
         visible: usize,
         params: &CanvasViewParams<'_>,
-    ) -> Option<(f32, f32)> {
+        action: &mut super::CanvasAction,
+    ) {
         let rect = response.rect;
         let Some(gpu) = &self.gpu else {
             ui.painter().text(
@@ -129,7 +130,7 @@ impl Preview {
                 egui::TextStyle::Body.resolve(ui.style()),
                 ui.visuals().text_color(),
             );
-            return None;
+            return;
         };
         let renderer = self.renderer.get_or_insert_with(|| Renderer::new(gpu));
         let bounds = renderer.prepare(gpu, || {
@@ -162,10 +163,26 @@ impl Preview {
         egui::Image::new((id, rect.size()))
             .corner_radius(8)
             .paint_at(ui, rect);
-        response.hover_pos().map(|p| {
+        let right = self.camera.right();
+        let up = vec2(-right.y, right.x);
+        super::draw_route_handles(
+            ui,
+            response,
+            params,
+            action,
+            |x, y| {
+                let v = egui::pos2(x as f32, y as f32) * 0.1 - focus;
+                rect.center() + vec2(v.dot(right), -v.dot(up) * cos) * (fit * self.camera.zoom)
+            },
+            |p| {
+                let point = focus + self.camera.on_cloth(p - rect.center(), fit);
+                [point.x * 10.0, point.y * 10.0]
+            },
+        );
+        action.hover_mm = response.hover_pos().map(|p| {
             let point = focus + self.camera.on_cloth(p - rect.center(), fit);
             (point.x, point.y)
-        })
+        });
     }
 }
 

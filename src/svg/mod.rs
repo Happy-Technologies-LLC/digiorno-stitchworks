@@ -227,6 +227,11 @@ impl fmt::Display for LetterTrimMode {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ElementOverride {
+    /// Routing targets in SVG page millimeters, before centering and scaling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_mm: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_mm: Option<[f64; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<StitchKindChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -265,7 +270,9 @@ pub struct ElementOverride {
 
 impl ElementOverride {
     pub fn is_empty(&self) -> bool {
-        self.kind.is_none()
+        self.start_mm.is_none()
+            && self.end_mm.is_none()
+            && self.kind.is_none()
             && self.color.is_none()
             && self.angle_deg.is_none()
             && self.row_spacing_mm.is_none()
@@ -360,6 +367,8 @@ const fn default_underpath_routing() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SvgStitchRecipe {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sewing_order: Vec<String>,
     #[serde(default)]
     pub color_sort: bool,
     #[serde(default = "default_tie_off_locks")]
@@ -379,6 +388,7 @@ pub struct SvgStitchRecipe {
 impl Default for SvgStitchRecipe {
     fn default() -> Self {
         Self {
+            sewing_order: Vec::new(),
             color_sort: false,
             tie_off_locks: default_tie_off_locks(),
             trim_distance_mm: default_trim_distance_mm(),
@@ -396,7 +406,8 @@ impl SvgStitchRecipe {
     }
 
     pub fn is_default(&self) -> bool {
-        !self.color_sort
+        self.sewing_order.is_empty()
+            && !self.color_sort
             && self.tie_off_locks == default_tie_off_locks()
             && (self.trim_distance_mm - default_trim_distance_mm()).abs() < 1e-6
             && (self.min_stitch_mm - default_min_stitch_mm()).abs() < 1e-6
@@ -461,6 +472,12 @@ pub struct SvgElementSummary {
     /// `(start_drawn_stitch_idx, end_drawn_stitch_idx)` across `Design` drawn `Stitch` moves.
     pub stitch_range: Option<(usize, usize)>,
     pub is_standalone_lettering: bool,
+    #[serde(skip)]
+    pub(crate) thread_stop: Option<usize>,
+    #[serde(skip)]
+    pub(crate) compound: bool,
+    #[serde(skip)]
+    pub(crate) endpoints: Option<[(i32, i32); 2]>,
 }
 
 #[derive(Debug, Clone)]
@@ -471,6 +488,14 @@ pub struct SvgCompileReport {
     pub recipe: SvgStitchRecipe,
     pub recipe_path: Option<PathBuf>,
     pub elapsed_ms: f64,
+    center_mm: [f64; 2],
+    units_per_mm: [f64; 2],
+}
+
+impl SvgCompileReport {
+    pub(crate) fn page_mm(&self, units: [f32; 2]) -> [f64; 2] {
+        std::array::from_fn(|i| self.center_mm[i] + f64::from(units[i]) / self.units_per_mm[i])
+    }
 }
 
 pub fn is_svg_path(path: &Path) -> bool {
@@ -666,7 +691,17 @@ pub fn compile_svg_str(
         });
     }
 
-    if recipe.color_sort {
+    let manual_order = !recipe.sewing_order.is_empty();
+    if manual_order {
+        // Stable sort leaves newly added elements in source order at the end.
+        let ranks: HashMap<_, _> = recipe
+            .sewing_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        work_items.sort_by_key(|item| ranks.get(&item.element.id).copied().unwrap_or(usize::MAX));
+    } else if recipe.color_sort {
         let mut first_seen: HashMap<u8, usize> = HashMap::new();
         for item in &work_items {
             if item.effective_kind != StitchKindChoice::Ignore {
@@ -700,6 +735,24 @@ pub fn compile_svg_str(
     }
 
     let mut outputs: Vec<PlannedOutput> = Vec::with_capacity(work_items.len());
+    let mut endpoints: Vec<Option<[Pt; 2]>> = vec![None; work_items.len()];
+    let mut record_stitch = |index: usize, p: Pt| {
+        endpoints[index].get_or_insert([p, p])[1] = p;
+    };
+    let entry_hint = |item: &PlannedItem, near| {
+        recipe
+            .elements
+            .get(&item.element.id)
+            .filter(|_| {
+                matches!(
+                    item.effective_kind,
+                    StitchKindChoice::Running | StitchKindChoice::Bean | StitchKindChoice::Tatami
+                )
+            })
+            .and_then(|ov| ov.start_mm)
+            .map(|[x, y]| Pt::new(x, y))
+            .or_else(|| item_anchor_point(item, near))
+    };
     let mut cumulative_drawn = 0usize;
 
     let mut idx = 0usize;
@@ -715,6 +768,7 @@ pub fn compile_svg_str(
             let mut batch_cols: Vec<satin::PreparedSatin> = Vec::new();
             let mut j = idx;
             while j < work_items.len()
+                && (!manual_order || j == idx)
                 && work_items[j].effective_color == batch_color
                 && matches!(
                     work_items[j].effective_kind,
@@ -744,7 +798,7 @@ pub fn compile_svg_str(
                     .iter()
                     .find(|it| it.effective_kind != StitchKindChoice::Ignore)
                     .filter(|next_it| next_it.effective_color == batch_color)
-                    .and_then(|next_it| item_anchor_point(next_it, batch_ref));
+                    .and_then(|next_it| entry_hint(next_it, batch_ref));
 
                 let routed = sanitize_attributed_moves(
                     satin::auto_route_satin_columns(
@@ -772,6 +826,9 @@ pub fn compile_svg_str(
                                 effective_kind: work_items[k].effective_kind,
                                 stitch_count: 0,
                                 bounds_units: None,
+                                thread_stop: None,
+                                compound: false,
+                                endpoints: None,
                                 stitch_range: None,
                                 is_standalone_lettering: work_items[k].is_standalone_lettering,
                             },
@@ -849,6 +906,7 @@ pub fn compile_svg_str(
                             pending_tie_in = recipe.tie_off_locks;
                         }
                         EmittedMove::Stitch(p) => {
+                            record_stitch(am.owner_idx, p);
                             mins_x[local_k] = mins_x[local_k].min(p.x);
                             mins_y[local_k] = mins_y[local_k].min(p.y);
                             maxs_x[local_k] = maxs_x[local_k].max(p.x);
@@ -971,6 +1029,9 @@ pub fn compile_svg_str(
                             effective_kind: item_k.effective_kind,
                             stitch_count: counts[local_k],
                             bounds_units: None,
+                            thread_stop: threads.len().checked_sub(1),
+                            compound: false,
+                            endpoints: None,
                             stitch_range: (de > ds).then_some((ds, de)),
                             is_standalone_lettering: item_k.is_standalone_lettering,
                         },
@@ -1000,7 +1061,7 @@ pub fn compile_svg_str(
                     .iter()
                     .find(|it| it.effective_kind != StitchKindChoice::Ignore)
                     .filter(|next_it| next_it.effective_color == item.effective_color)
-                    .and_then(|next_it| item_anchor_point(next_it, item_ref))
+                    .and_then(|next_it| entry_hint(next_it, item_ref))
             } else {
                 None
             };
@@ -1035,6 +1096,9 @@ pub fn compile_svg_str(
                     effective_kind: item.effective_kind,
                     stitch_count: 0,
                     bounds_units: None,
+                    thread_stop: None,
+                    compound: false,
+                    endpoints: None,
                     stitch_range: None,
                     is_standalone_lettering: item.is_standalone_lettering,
                 },
@@ -1104,6 +1168,7 @@ pub fn compile_svg_str(
                     pending_tie_in = recipe.tie_off_locks;
                 }
                 EmittedMove::Stitch(p) => {
+                    record_stitch(idx, p);
                     min_x = min_x.min(p.x);
                     min_y = min_y.min(p.y);
                     max_x = max_x.max(p.x);
@@ -1191,6 +1256,9 @@ pub fn compile_svg_str(
                 effective_kind: item.effective_kind,
                 stitch_count: elem_drawn_end.saturating_sub(elem_drawn_start),
                 bounds_units: None,
+                thread_stop: threads.len().checked_sub(1),
+                compound: item.element.subpaths_mm.len() > 1,
+                endpoints: None,
                 stitch_range: (elem_drawn_end > elem_drawn_start)
                     .then_some((elem_drawn_start, elem_drawn_end)),
                 is_standalone_lettering: item.is_standalone_lettering,
@@ -1273,7 +1341,9 @@ pub fn compile_svg_str(
 
     let elements = outputs
         .into_iter()
-        .map(|mut out| {
+        .zip(endpoints)
+        .map(|(mut out, pair)| {
+            out.summary_base.endpoints = pair.map(|pts| pts.map(to_units));
             if let Some([min_x, min_y, max_x, max_y]) = out.raw_bounds_mm {
                 let (x0, y0) = to_units(Pt::new(min_x, min_y));
                 let (x1, y1) = to_units(Pt::new(max_x, max_y));
@@ -1299,6 +1369,14 @@ pub fn compile_svg_str(
         warnings,
         recipe: recipe.clone(),
         recipe_path: None,
+        center_mm: [cx_mm, cy_mm],
+        units_per_mm: [
+            unit_scale,
+            match options.input_y_axis {
+                InputYAxis::Down => -unit_scale,
+                InputYAxis::Up => unit_scale,
+            },
+        ],
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
 }
@@ -1468,6 +1546,8 @@ fn digitize_element(
     end_hint: Option<Pt>,
     warnings: &mut Vec<String>,
 ) -> Vec<EmittedMove> {
+    let pinned_start = ov.and_then(|o| o.start_mm).map(|[x, y]| Pt::new(x, y));
+    let pinned_end = ov.and_then(|o| o.end_mm).map(|[x, y]| Pt::new(x, y));
     let inline = &el.inline_defaults;
     let angle_deg = ov
         .and_then(|o| o.angle_deg)
@@ -1580,9 +1660,10 @@ fn digitize_element(
                 underlay,
                 min_stitch_mm,
                 trim_distance_mm,
-                underpath_routing,
-                start_hint,
-                end_hint,
+                underpath_routing || pinned_start.is_some() || pinned_end.is_some(),
+                pinned_start.or(start_hint),
+                pinned_end.or(end_hint),
+                pinned_start.is_some(),
             )
         }
         StitchKindChoice::SatinColumn => {
@@ -1618,7 +1699,8 @@ fn digitize_element(
                         1,
                         min_stitch_mm,
                         trim_distance_mm,
-                        start_hint,
+                        start_hint.filter(|_| underpath_routing),
+                        None,
                         underpath_routing,
                     )
                 }
@@ -1665,7 +1747,8 @@ fn digitize_element(
                 passes,
                 min_stitch_mm,
                 trim_distance_mm,
-                start_hint,
+                pinned_start.or(start_hint.filter(|_| underpath_routing)),
+                pinned_end,
                 underpath_routing,
             )
         }
@@ -1677,7 +1760,8 @@ fn digitize_element(
                 1,
                 min_stitch_mm,
                 trim_distance_mm,
-                start_hint,
+                pinned_start.or(start_hint.filter(|_| underpath_routing)),
+                pinned_end,
                 underpath_routing,
             )
         }
@@ -2182,6 +2266,93 @@ mod tests {
         let empty_recipe = SvgStitchRecipe::default();
         save_sidecar_recipe(&svg_path, &empty_recipe).unwrap();
         assert!(!saved.exists());
+    }
+
+    #[test]
+    fn pinned_routes_and_manual_order_survive_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("route.svg");
+        fs::write(&path, r##"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
+          <path id="line" fill="none" stroke="#ff0000" d="M2 2H18"/>
+          <rect id="fill" fill="#0000ff" x="24" y="2" width="24" height="30"/>
+          <path id="ring" fill="none" stroke="#ff0000" d="M2 10H18V30H2Z"/>
+        </svg>"##).unwrap();
+        let mut recipe = SvgStitchRecipe {
+            sewing_order: vec!["ring".into(), "removed".into(), "fill".into()],
+            color_sort: true,
+            underpath_routing: false,
+            ..Default::default()
+        };
+        for (id, target) in [("line", [18., 2.]), ("ring", [18., 30.])] {
+            let ov = recipe.elements.entry(id.into()).or_default();
+            ov.kind = Some(StitchKindChoice::Running);
+            ov.start_mm = Some(target);
+        }
+        let fill = recipe.elements.entry("fill".into()).or_default();
+        fill.start_mm = Some([24., 14.]);
+        fill.end_mm = Some([48., 2.]);
+        fill.underlay = Some(UnderlayMode::None);
+        save_sidecar_recipe(&path, &recipe).unwrap();
+        for axis in [InputYAxis::Up, InputYAxis::Down] {
+            let opts = LoadOptions {
+                input_y_axis: axis,
+                scale: 1.25,
+                ..Default::default()
+            };
+            let report = compile_svg_file(&path, &opts, None).unwrap();
+            assert_eq!(report.recipe, recipe);
+            assert_eq!(report.design.threads.len(), 3);
+            let ids: Vec<_> = report.elements.iter().map(|el| el.id.as_str()).collect();
+            assert_eq!(ids, ["ring", "fill", "line"]);
+            for (el, wanted) in report.elements.iter().zip([
+                [[18., 30.], [18., 30.]],
+                [[24., 14.], [48., 2.]],
+                [[18., 2.], [2., 2.]],
+            ]) {
+                for ((x, y), [tx, ty]) in el.endpoints.unwrap().into_iter().zip(wanted) {
+                    let [a, b] = report.page_mm([x as f32, y as f32]);
+                    assert!(
+                        (tx - a).hypot(ty - b) < 0.5,
+                        "{} got {a},{b} wanted {tx},{ty}",
+                        el.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn routing_pins_guide_underlay_and_compound_paths() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
+          <rect id="fill" fill="#0000ff" x="24" y="2" width="24" height="30"/>
+          <path id="lines" fill="none" stroke="#ff0000" d="M2 2H18 M2 6H18"/>
+        </svg>"##;
+        let mut recipe = SvgStitchRecipe::default();
+        let line = recipe.elements.entry("lines".into()).or_default();
+        line.kind = Some(StitchKindChoice::Running);
+        line.start_mm = Some([18., 2.]);
+        line.end_mm = Some([2., 6.]);
+        for underlay in [UnderlayMode::Auto, UnderlayMode::TatamiCross] {
+            let fill = recipe.elements.entry("fill".into()).or_default();
+            fill.underlay = Some(underlay);
+            fill.start_mm = Some([48., 18.]);
+            fill.end_mm = Some([24., 32.]);
+            let report = compile_svg_str(svg, "pins", &LoadOptions::default(), &recipe).unwrap();
+            for (el, wanted) in report
+                .elements
+                .iter()
+                .zip([[[48., 18.], [24., 32.]], [[18., 2.], [2., 6.]]])
+            {
+                for ((x, y), [tx, ty]) in el.endpoints.unwrap().into_iter().zip(wanted) {
+                    let [a, b] = report.page_mm([x as f32, y as f32]);
+                    assert!(
+                        (tx - a).hypot(ty - b) < 1.4,
+                        "{} {underlay:?} got {a},{b} wanted {tx},{ty}",
+                        el.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]

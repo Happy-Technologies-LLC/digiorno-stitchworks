@@ -18,6 +18,7 @@ pub(crate) fn generate_running(
         min_stitch_mm,
         trim_distance_mm,
         None,
+        None,
         false,
     )
 }
@@ -31,6 +32,7 @@ pub(crate) fn generate_running_routed(
     min_stitch_mm: f64,
     trim_distance_mm: f64,
     start_hint: Option<Pt>,
+    end_hint: Option<Pt>,
     auto_route: bool,
 ) -> Vec<EmittedMove> {
     let step_len = stitch_length_mm.clamp(0.5, 8.0);
@@ -41,14 +43,23 @@ pub(crate) fn generate_running_routed(
     let mut last_pos: Option<Pt> = None;
 
     for (idx, sp) in subpaths.iter().enumerate() {
-        let is_closed = closed_flags.get(idx).copied().unwrap_or(false)
-            || is_closed_ring(sp, 0.15);
+        let is_closed = closed_flags.get(idx).copied().unwrap_or(false) || is_closed_ring(sp, 0.15);
         let mut resampled = resample_polyline_with_corners(sp, is_closed, step_len, min_step);
         if resampled.len() < 2 {
             continue;
         }
 
-        if auto_route && let Some(ref_pt) = last_pos.or(start_hint) {
+        // Compound paths retain subpath order. Pin their outer endpoints
+        // independently, leaving intermediate travel to the automatic router.
+        let exit = idx > 0 && idx + 1 == subpaths.len() && end_hint.is_some();
+        let reference = if exit {
+            end_hint
+        } else if last_pos.is_none() {
+            start_hint
+        } else {
+            last_pos.filter(|_| auto_route)
+        };
+        if let Some(ref_pt) = reference {
             if is_closed {
                 let open_len = if resampled.len() >= 3
                     && resampled.first().unwrap().dist(*resampled.last().unwrap()) <= 1e-4
@@ -69,8 +80,11 @@ pub(crate) fn generate_running_routed(
                     rotated.push(rotated[0]);
                     resampled = rotated;
                 }
-            } else if resampled.last().unwrap().dist(ref_pt) + 0.25 < resampled[0].dist(ref_pt) {
-                resampled.reverse();
+            } else {
+                let delta = resampled[0].dist(ref_pt) - resampled.last().unwrap().dist(ref_pt);
+                if (if exit { -delta } else { delta }) > 0.25 {
+                    resampled.reverse();
+                }
             }
         }
 

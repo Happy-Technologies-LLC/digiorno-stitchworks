@@ -348,7 +348,8 @@ pub(crate) fn generate_text_stitches(params: &TextStitchParams<'_>) -> Vec<Emitt
                                 bean_passes,
                                 params.min_stitch_mm,
                                 params.trim_distance_mm,
-                                prev_stroke_pos,
+                                prev_stroke_pos.filter(|_| params.underpath_routing),
+                                None,
                                 params.underpath_routing,
                             )
                         }

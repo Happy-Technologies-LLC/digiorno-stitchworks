@@ -19,6 +19,7 @@ pub(crate) fn generate_tatami(
     underpath: bool,
     start_hint: Option<Pt>,
     end_hint: Option<Pt>,
+    pin_start: bool,
 ) -> Vec<EmittedMove> {
     let clean_rings = normalize_rings(subpaths);
     if clean_rings.is_empty() {
@@ -26,12 +27,33 @@ pub(crate) fn generate_tatami(
     }
 
     let angle_rad = angle_deg.to_radians();
-    let rot_rings: Vec<Vec<Pt>> = clean_rings
+    let mut rot_rings: Vec<Vec<Pt>> = clean_rings
         .iter()
         .map(|ring| ring.iter().map(|p| p.rot_rad(-angle_rad)).collect())
         .collect();
     let rot_start_hint = start_hint.map(|p| p.rot_rad(-angle_rad));
     let rot_end_hint = end_hint.map(|p| p.rot_rad(-angle_rad));
+
+    // Place the requested boundary point in the travel graph. This also
+    // starts contour underlay on the requested ring of a compound fill.
+    if pin_start && let Some(target) = rot_start_hint {
+        let mut best = (f64::INFINITY, 0, 0, target);
+        for (r, ring) in rot_rings.iter().enumerate() {
+            for i in 0..ring.len() {
+                let (d, p, _) =
+                    super::closest_point_on_segment(target, ring[i], ring[(i + 1) % ring.len()]);
+                if d < best.0 {
+                    best = (d, r, i, p);
+                }
+            }
+        }
+        let (_, r, i, point) = best;
+        rot_rings.swap(0, r);
+        let ring = &mut rot_rings[0];
+        if ring[i].dist(point) > 0.05 && ring[(i + 1) % ring.len()].dist(point) > 0.05 {
+            ring.insert(i + 1, point);
+        }
+    }
 
     let mut moves = Vec::new();
 
@@ -43,6 +65,7 @@ pub(crate) fn generate_tatami(
         trim_distance_mm,
         underpath,
         rot_start_hint,
+        pin_start,
         &mut moves,
     );
 
@@ -63,6 +86,7 @@ pub(crate) fn generate_tatami(
         underpath,
         top_start_hint,
         rot_end_hint,
+        pin_start && last_underlay.is_none(),
     );
     if !moves.is_empty()
         && let Some(first_top) = top_moves.iter().find_map(|m| match m {
@@ -109,6 +133,7 @@ fn emit_tatami_underlay(
     trim_distance_mm: f64,
     underpath: bool,
     rot_start_hint: Option<Pt>,
+    pin_start: bool,
     moves: &mut Vec<EmittedMove>,
 ) {
     let total_area: f64 = rot_rings.iter().map(|r| signed_area(r).abs()).sum();
@@ -190,6 +215,7 @@ fn emit_tatami_underlay(
             underpath,
             cross_start_hint,
             None,
+            pin_start && last_pt.is_none(),
         );
         if !moves.is_empty()
             && let Some(first_pt) = cross_moves.iter().find_map(|m| match m {
@@ -295,6 +321,7 @@ fn generate_tatami_pass(
     underpath: bool,
     start_hint: Option<Pt>,
     end_hint: Option<Pt>,
+    pin_start: bool,
 ) -> Vec<EmittedMove> {
     let mut y_min = f64::INFINITY;
     let mut y_max = f64::NEG_INFINITY;
@@ -406,7 +433,7 @@ fn generate_tatami_pass(
         return moves;
     }
 
-    route_sections_tree_underpath(
+    let mut moves = route_sections_tree_underpath(
         &sections,
         &graph,
         stitch_length_mm,
@@ -414,7 +441,33 @@ fn generate_tatami_pass(
         trim_distance_mm,
         start_hint,
         end_hint,
-    )
+    );
+
+    // When there is no contour underlay, reach the first row through
+    // unsewn fabric. Never join a pin across a hole or a disconnected island.
+    if pin_start
+        && let Some(target) = start_hint
+        && let Some(EmittedMove::Stitch(first)) = moves.first()
+        && let Some(goal) = graph.coords.iter().position(|p| p.dist(*first) < 1e-4)
+    {
+        let paths = dijkstra(&graph, goal, None, None);
+        let entry = (0..graph.coords.len())
+            .filter(|&i| graph.node_owner[i].is_none() && paths.dist[i].is_finite())
+            .min_by(|&a, &b| {
+                graph.coords[a]
+                    .dist(target)
+                    .total_cmp(&graph.coords[b].dist(target))
+            });
+        if let Some(entry) = entry {
+            let mut nodes = reconstruct_path(&paths.prev, goal, entry);
+            nodes.reverse();
+            let mut lead = vec![EmittedMove::Stitch(graph.coords[entry])];
+            emit_graph_travel(&graph.coords, &nodes, 2.2, min_stitch_mm, &mut lead);
+            lead.append(&mut moves);
+            return lead;
+        }
+    }
+    moves
 }
 
 fn slice_rings_at_y(
@@ -1851,6 +1904,7 @@ mod tests {
             true,
             None,
             None,
+            false,
         );
         let mut pts = Vec::new();
         for mv in &moves {
@@ -1905,6 +1959,7 @@ mod tests {
             true,
             Some(Pt::new(4.0, 27.0)),
             Some(Pt::new(26.0, 27.0)),
+            false,
         );
         let mut pts = Vec::new();
         for mv in &moves {

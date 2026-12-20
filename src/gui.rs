@@ -2569,21 +2569,6 @@ impl Designer1App {
             return;
         };
         next_recipe.prune_empty_overrides();
-        if let Err(err) = save_sidecar_recipe(&svg_path, &next_recipe) {
-            self.error = Some(format!("{err:#}"));
-            return;
-        }
-        let prev_overrides: Vec<Option<u8>> = self
-            .design
-            .as_ref()
-            .map(|d| {
-                d.threads
-                    .iter()
-                    .map(|t| t.has_shv_override().then(|| t.shv_color().index))
-                    .collect()
-            })
-            .unwrap_or_default();
-
         let mut report = match compile_svg_file(&svg_path, &self.load_options(), Some(&next_recipe))
         {
             Ok(rep) => rep,
@@ -2593,16 +2578,31 @@ impl Designer1App {
             }
         };
 
-        for (thread, maybe_override) in report
-            .design
-            .threads
-            .iter_mut()
-            .zip(prev_overrides.into_iter())
-        {
-            if let Some(shv_idx) = maybe_override
-                && let Some(updated) = thread.with_shv_override(shv_idx)
-            {
-                *thread = updated;
+        if let Err(err) = save_sidecar_recipe(&svg_path, &next_recipe) {
+            self.error = Some(format!("{err:#}"));
+            return;
+        }
+        // Stops may move, merge or split. Carry palette edits with the
+        // originating element instead of applying them to the same slot.
+        if let (Some(prev), Some(design)) = (&self.svg_report, &self.design) {
+            let overrides: HashMap<_, _> = prev
+                .elements
+                .iter()
+                .filter_map(|el| {
+                    let thread = design.threads.get(el.thread_stop?)?;
+                    thread
+                        .has_shv_override()
+                        .then(|| (&el.id, thread.shv_color().index))
+                })
+                .collect();
+            for el in &report.elements {
+                if let Some(stop) = el.thread_stop
+                    && let Some(&idx) = overrides.get(&el.id)
+                    && let Some(thread) = report.design.threads.get_mut(stop)
+                    && let Some(updated) = thread.with_shv_override(idx)
+                {
+                    *thread = updated;
+                }
             }
         }
         if !self.name_override.trim().is_empty() {
@@ -2803,7 +2803,9 @@ impl Designer1App {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .checkbox(&mut next_recipe.color_sort, "Color Sort")
+                    .add_enabled(next_recipe.sewing_order.is_empty(),
+                        egui::Checkbox::new(&mut next_recipe.color_sort, "Color Sort"))
+                    .on_disabled_hover_text("Reset sewing order to enable Color Sort")
                     .on_hover_text("Group matching SHV thread colors to minimize thread changes")
                     .changed()
                 {
@@ -2869,10 +2871,19 @@ impl Designer1App {
         self.hovered_svg_element = None;
         let mut scrub_target: Option<SvgElementSummary> = None;
         let mut add_text_clicked = false;
+        struct MovingElement(usize);
+        let mut reorder = None;
+        let mut reset = false;
 
         card_frame(theme).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("Sewing Order");
+                if !report.recipe.sewing_order.is_empty() {
+                    reset = ui
+                        .small_button("Reset")
+                        .on_hover_text("Restore automatic order")
+                        .clicked();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button(format!("{} Add Text", icons::PLUS))
@@ -2890,60 +2901,108 @@ impl Designer1App {
                 .max_height(210.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for el in &report.elements {
+                    for (index, el) in report.elements.iter().enumerate() {
                         let is_selected =
                             self.selected_svg_element.as_deref() == Some(el.id.as_str());
                         let swatch = crate::color::Rgb::parse(&el.color_hex)
                             .map(|c| Color32::from_rgb(c.r, c.g, c.b))
                             .unwrap_or(Color32::GRAY);
                         let raw_name = el.label.as_deref().unwrap_or(&el.id);
-                        egui::Sides::new().shrink_left().show(
-                            ui,
-                            |ui| {
-                                paint_color_dot(
+                        let row = ui
+                            .scope(|ui| {
+                                egui::Sides::new().shrink_left().show(
                                     ui,
-                                    swatch,
-                                    Stroke::new(1.0, ui.visuals().weak_text_color()),
-                                );
-                                let sel_resp = ui.add(
-                                    egui::Button::selectable(is_selected, raw_name).truncate(),
-                                );
-                                if sel_resp.clicked() {
-                                    self.selected_svg_element = Some(el.id.clone());
-                                }
-                                if sel_resp.hovered() {
-                                    self.hovered_svg_element = Some(el.id.clone());
-                                }
-                                sel_resp.on_hover_text(format!(
-                                    "#{} <{}> · {} · {} stitches",
-                                    el.id,
-                                    el.tag,
-                                    el.effective_kind.label(),
-                                    el.stitch_count
-                                ))
-                            },
-                            |ui| {
-                                if el.stitch_range.is_some()
-                                    && ui
-                                        .small_button(icons::CROSSHAIR)
-                                        .on_hover_text("Scrub stitch view to this element")
-                                        .clicked()
-                                {
-                                    scrub_target = Some(el.clone());
-                                }
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} · {}",
-                                        el.effective_kind.short_label(),
-                                        el.stitch_count
-                                    ))
-                                    .small(),
-                                );
-                            },
-                        );
+                                    |ui| {
+                                        let grip = ui
+                                            .add(
+                                                egui::Label::new(format!(
+                                                    "{} {}",
+                                                    icons::DOTS_SIX_VERTICAL,
+                                                    index + 1
+                                                ))
+                                                .sense(Sense::drag()),
+                                            )
+                                            .on_hover_text("Drag to change sewing order");
+                                        grip.dnd_set_drag_payload(MovingElement(index));
+                                        paint_color_dot(
+                                            ui,
+                                            swatch,
+                                            Stroke::new(1.0, ui.visuals().weak_text_color()),
+                                        );
+                                        let sel_resp = ui.add(
+                                            egui::Button::selectable(is_selected, raw_name)
+                                                .truncate(),
+                                        );
+                                        if sel_resp.clicked() {
+                                            self.selected_svg_element = Some(el.id.clone());
+                                        }
+                                        if sel_resp.hovered() {
+                                            self.hovered_svg_element = Some(el.id.clone());
+                                        }
+                                        sel_resp.on_hover_text(format!(
+                                            "#{} <{}> · {} · {} stitches",
+                                            el.id,
+                                            el.tag,
+                                            el.effective_kind.label(),
+                                            el.stitch_count
+                                        ))
+                                    },
+                                    |ui| {
+                                        if el.stitch_range.is_some()
+                                            && ui
+                                                .small_button(icons::CROSSHAIR)
+                                                .on_hover_text("Scrub stitch view to this element")
+                                                .clicked()
+                                        {
+                                            scrub_target = Some(el.clone());
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {}",
+                                                el.effective_kind.short_label(),
+                                                el.stitch_count
+                                            ))
+                                            .small(),
+                                        );
+                                    },
+                                )
+                            })
+                            .response;
+                        if let Some(src) = row.dnd_hover_payload::<MovingElement>()
+                            && src.0 < report.elements.len()
+                            && src.0 != index
+                        {
+                            let y = if src.0 < index {
+                                row.rect.bottom()
+                            } else {
+                                row.rect.top()
+                            };
+                            ui.painter().hline(
+                                row.rect.x_range(),
+                                y,
+                                Stroke::new(2.0, theme.accent_fill),
+                            );
+                            if row.dnd_release_payload::<MovingElement>().is_some() {
+                                reorder = Some((src.0, index));
+                            }
+                        }
                     }
                 });
         });
+
+        if reset {
+            let mut recipe = report.recipe.clone();
+            recipe.sewing_order.clear();
+            self.apply_svg_recipe_edit(recipe);
+        } else if let Some((from, to)) = reorder {
+            let mut recipe = report.recipe.clone();
+            let mut ids: Vec<_> = report.elements.iter().map(|e| e.id.clone()).collect();
+            let moved = ids.remove(from);
+            self.selected_svg_element = Some(moved.clone());
+            ids.insert(to, moved);
+            recipe.sewing_order = ids;
+            self.apply_svg_recipe_edit(recipe);
+        }
 
         if let Some(el) = scrub_target {
             self.selected_svg_element = Some(el.id.clone());
@@ -3002,6 +3061,8 @@ impl Designer1App {
                                 .selectable_value(&mut mode_choice, opt, opt.label())
                                 .changed()
                             {
+                                ov.start_mm = None;
+                                ov.end_mm = None;
                                 ov.kind =
                                     (mode_choice != StitchKindChoice::Auto).then_some(mode_choice);
                                 changed = true;
@@ -3009,6 +3070,43 @@ impl Designer1App {
                         }
                     });
             });
+
+            if let Some([start, end]) = el.endpoints
+                && editable_route(el)
+            {
+                ui.horizontal_wrapped(|ui| {
+                    if el.effective_kind == StitchKindChoice::Tatami {
+                        ui.small("Drag start and end to guide fill routing.");
+                    } else if el.compound {
+                        ui.small("Drag the first and last path endpoints.");
+                    } else if start == end {
+                        ui.small("Drag the loop start on the canvas.");
+                    } else if ui.small_button("Reverse direction").clicked() {
+                        ov.start_mm = Some(report.page_mm([end.0 as f32, end.1 as f32]));
+                        changed = true;
+                    }
+                    if (ov.start_mm.is_some() || ov.end_mm.is_some())
+                        && ui.small_button("Reset routing").clicked()
+                    {
+                        ov.start_mm = None;
+                        ov.end_mm = None;
+                        changed = true;
+                    }
+                });
+            }
+            if let Some([_, end]) = el.endpoints
+                && let Some([next, _]) = report
+                    .elements
+                    .iter()
+                    .skip_while(|e| e.id != el.id)
+                    .skip(1)
+                    .find(|e| e.stitch_count > 0)
+                    .and_then(|e| e.endpoints)
+            {
+                let gap =
+                    Vec2::new((next.0 - end.0) as f32, (next.1 - end.1) as f32).length() / 10.0;
+                ui.small(format!("{gap:.1} mm to next object"));
+            }
 
             // Thread color hex editor
             ui.horizontal(|ui| {
@@ -3446,6 +3544,7 @@ impl Designer1App {
 
         if delete_standalone {
             next_recipe.extra_lettering.retain(|s| s.id != selected_id);
+            next_recipe.sewing_order.retain(|id| id != &selected_id);
             next_recipe.elements.remove(&selected_id);
             self.selected_svg_element = None;
             self.apply_svg_recipe_edit(next_recipe);
@@ -3895,6 +3994,20 @@ impl Designer1App {
                 &mut self.stitch_playing,
             );
             self.canvas_hover_mm = action.hover_mm;
+            if let Some((exit, units)) = action.route_target
+                && let Some(report) = &self.svg_report
+                && let Some(id) = &self.selected_svg_element
+            {
+                let mut recipe = report.recipe.clone();
+                let ov = recipe.elements.entry(id.clone()).or_default();
+                let target = Some(report.page_mm(units));
+                if exit {
+                    ov.end_mm = target;
+                } else {
+                    ov.start_mm = target;
+                }
+                self.apply_svg_recipe_edit(recipe);
+            }
             if let Some(clicked_id) = action.clicked_svg_element {
                 self.selected_svg_element = Some(clicked_id);
             }
@@ -6622,6 +6735,139 @@ struct CanvasAction {
     jump_stop: Option<isize>,
     set_speed: Option<PlaybackSpeed>,
     clicked_svg_element: Option<String>,
+    route_target: Option<(bool, [f32; 2])>,
+}
+
+fn editable_route(el: &SvgElementSummary) -> bool {
+    matches!(
+        el.effective_kind,
+        StitchKindChoice::Running | StitchKindChoice::Bean | StitchKindChoice::Tatami
+    )
+}
+
+fn draw_route_handles(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    params: &CanvasViewParams<'_>,
+    action: &mut CanvasAction,
+    map: impl Fn(i32, i32) -> Pos2,
+    unmap: impl Fn(Pos2) -> [f32; 2],
+) {
+    if !params.allow_svg_element_pick {
+        return;
+    }
+    let rect = response.rect;
+    if response.clicked()
+        && let Some(pos) = response.interact_pointer_pos()
+        && rect.contains(pos)
+    {
+        let [x_u, y_u] = unmap(pos).map(|v| v.round() as i32);
+        let picked = params
+            .svg_elements
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, el)| {
+                let [left, bottom, right, top] = el.bounds_units?;
+                if x_u >= left - 15 && x_u <= right + 15 && y_u >= bottom - 15 && y_u <= top + 15 {
+                    let area = ((right - left).max(1) as i64) * ((top - bottom).max(1) as i64);
+                    Some((area, std::cmp::Reverse(idx), el.id.as_str()))
+                } else {
+                    None
+                }
+            })
+            .min();
+        if let Some((_, _, id)) = picked {
+            action.clicked_svg_element = Some(id.to_owned());
+        }
+    }
+
+    let Some(el) = params
+        .svg_elements
+        .iter()
+        .find(|e| Some(e.id.as_str()) == params.selected_svg_element && editable_route(e))
+    else {
+        return;
+    };
+    let Some([a, b]) = el.endpoints else { return };
+    let fill = el.effective_kind == StitchKindChoice::Tatami;
+    let independent = fill || el.compound;
+    let single = !independent && a == b;
+    let start = map(a.0, a.1);
+    let end = map(b.0, b.1);
+    let painter = ui.painter_at(rect);
+    for (exit, anchor) in [(false, start), (true, end)] {
+        if exit && single {
+            continue;
+        }
+        let offset = if !single && start.distance(end) < 26.0 {
+            Vec2::new(
+                if exit == (end.x >= start.x) {
+                    14.0
+                } else {
+                    -14.0
+                },
+                0.0,
+            )
+        } else {
+            Vec2::ZERO
+        };
+        let handle = anchor + offset;
+        let hit = Rect::from_center_size(handle, Vec2::splat(24.0)).intersect(rect);
+        let label = match (single, exit, fill) {
+            (_, true, false) if el.compound => "Drag to set the last path’s exit",
+            (_, false, false) if el.compound => "Drag to set the first path’s entry",
+            (true, _, _) => "Drag to move the loop start and end",
+            (_, true, true) => "Drag to choose the nearest feasible fill exit",
+            (_, false, true) => "Drag to set the fill entry",
+            (_, true, false) => "Drag the end to reverse the path",
+            _ => "Drag the start to reverse the path",
+        };
+        let drag = ui
+            .interact(
+                hit,
+                response.id.with((&el.id, exit)),
+                Sense::click_and_drag(),
+            )
+            .on_hover_and_drag_cursor(CursorIcon::Grab)
+            .on_hover_text(label);
+        let pos = if (drag.dragged() || drag.drag_stopped())
+            && let Some(pos) = drag.interact_pointer_pos()
+        {
+            if drag.drag_stopped() && rect.contains(pos) {
+                let mut target = unmap(pos);
+                if !independent && !single {
+                    // Open paths have exactly two possible orientations.
+                    let reverse =
+                        pos.distance(anchor) > pos.distance(if exit { start } else { end });
+                    let p = if reverse { b } else { a };
+                    target = [p.0 as f32, p.1 as f32];
+                }
+                action.route_target = Some((exit && independent, target));
+            }
+            pos
+        } else {
+            handle
+        };
+        let color = if exit {
+            Color32::from_rgb(191, 47, 58)
+        } else {
+            Color32::from_rgb(0, 121, 82)
+        };
+        painter.line_segment([anchor, pos], Stroke::new(2.0, color));
+        painter.circle(
+            pos,
+            if drag.hovered() { 11.0 } else { 9.5 },
+            color,
+            Stroke::new(2.0, Color32::WHITE),
+        );
+        painter.text(
+            pos,
+            egui::Align2::CENTER_CENTER,
+            if exit { "E" } else { "S" },
+            egui::FontId::proportional(12.0),
+            Color32::WHITE,
+        );
+    }
 }
 
 fn draw_design_path(
@@ -6954,31 +7200,12 @@ fn draw_design_path(
         );
     }
 
-    if params.allow_svg_element_pick
-        && response.clicked()
-        && let Some(pos) = response.interact_pointer_pos()
-        && rect.contains(pos)
-    {
-        let x_u = ((pos.x - center.x) / scale + design_center_x).round() as i32;
-        let y_u = ((center.y - pos.y) / scale + design_center_y).round() as i32;
-        let picked = params
-            .svg_elements
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, el)| {
-                let [left, bottom, right, top] = el.bounds_units?;
-                if x_u >= left - 15 && x_u <= right + 15 && y_u >= bottom - 15 && y_u <= top + 15 {
-                    let area = ((right - left).max(1) as i64) * ((top - bottom).max(1) as i64);
-                    Some((area, std::cmp::Reverse(idx), el.id.as_str()))
-                } else {
-                    None
-                }
-            })
-            .min();
-        if let Some((_, _, id)) = picked {
-            action.clicked_svg_element = Some(id.to_owned());
-        }
-    }
+    draw_route_handles(ui, response, params, action, map, |pos| {
+        [
+            (pos.x - center.x) / scale + design_center_x,
+            (center.y - pos.y) / scale + design_center_y,
+        ]
+    });
 
     action.hover_mm = ui
         .input(|i| i.pointer.hover_pos())
@@ -7009,8 +7236,15 @@ fn draw_canvas(
     let narrow = width_ems < 51.0;
     let stacked = width_ems < 55.0;
     if embroidery.enabled {
-        action.hover_mm =
-            embroidery.paint(ui, &response, design, stacked, *visible_stitches, params);
+        embroidery.paint(
+            ui,
+            &response,
+            design,
+            stacked,
+            *visible_stitches,
+            params,
+            &mut action,
+        );
     } else {
         draw_design_path(
             ui,
@@ -8241,6 +8475,71 @@ mod tests {
         app.restore_stashed_folder();
         assert!(app.disk_root.is_some());
         assert!(app.stashed_folder.is_none());
+    }
+
+    #[test]
+    fn stitcher_drags_loop_handle_and_order_without_panning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("objects.svg");
+        fs::write(&path, r##"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
+            <path id="loop" d="M 5 5 H 25 V 25 H 5 Z" fill="none" stroke="#ff0000" stroke-width="0.4"/>
+            <rect id="fill" x="30" y="5" width="20" height="20" fill="#0000ff"/>
+        </svg>"##).unwrap();
+        let mut app = Designer1App::default();
+        app.open_path(path.clone());
+        let threads = &mut app.design.as_mut().unwrap().threads;
+        threads[0] = threads[0].with_shv_override(3).unwrap();
+        app.inspector_tab = InspectorTab::Stitcher;
+        app.embroidery.enabled = false;
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions());
+        app.apply_visuals(&ctx);
+        let mut frame = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 900.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.show_app_ui(ui),
+            )
+        };
+        frame(vec![]);
+        let out = frame(vec![]);
+        let locate = |label: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let mut drag = |a, b| {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(a), button(a, true)]);
+            frame(vec![egui::Event::PointerMoved(b)]);
+            frame(vec![button(b, false)]);
+        };
+        let start = locate("S");
+        drag(start, start + Vec2::new(90.0, 0.0));
+        let grip = |i| locate(&format!("{} {i}", icons::DOTS_SIX_VERTICAL));
+        drag(grip(1), grip(2));
+        assert_eq!(app.path_view.pan, Vec2::ZERO);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        let saved = crate::svg::load_sidecar_recipe(&path).unwrap().unwrap();
+        assert!(saved.elements["loop"].start_mm.unwrap()[0] > 10.0);
+        assert_eq!(saved.sewing_order, ["fill", "loop"]);
+        assert_eq!(app.design.as_ref().unwrap().threads[1].shv_color().index, 3);
+        assert_eq!(app.selected_svg_element.as_deref(), Some("loop"));
+        assert!(validate_generated_shv(app.shv_bytes.as_ref().unwrap()).is_ok());
     }
 
     #[test]
