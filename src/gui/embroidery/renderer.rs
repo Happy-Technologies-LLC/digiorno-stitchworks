@@ -13,6 +13,7 @@ use egui::{Rect, TextureId, Vec2};
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 // The contact shadow pass samples the visible thread height in millimetres.
 const HEIGHT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
 struct Geometry {
     bounds: Rect,
@@ -99,7 +100,13 @@ impl Renderer {
                         cull_mode: Some(wgpu::Face::Back),
                         ..Default::default()
                     },
-                    depth_stencil: None,
+                    depth_stencil: (!shadows).then_some(wgpu::DepthStencilState {
+                        format: DEPTH,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
@@ -149,10 +156,22 @@ impl Renderer {
         self.last_frame = None;
     }
 
-    pub fn prepare(&mut self, gpu: &RenderState, build: impl FnOnce() -> Scene) -> Rect {
+    pub fn prepare(
+        &mut self,
+        gpu: &RenderState,
+        radius: f32,
+        build: impl FnOnce() -> Scene,
+    ) -> Rect {
+        if self
+            .last_frame
+            .is_some_and(|(view, _)| view.radius != radius)
+        {
+            self.invalidate();
+        }
         self.geometry
             .get_or_insert_with(|| {
-                let scene = build();
+                let mut scene = build();
+                scene.layer_stitches(radius);
                 Geometry {
                     bounds: scene.bounds,
                     counts: scene.counts,
@@ -207,6 +226,14 @@ impl Renderer {
                         wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     )),
                 ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &target.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.bindings, &[]);
@@ -222,8 +249,7 @@ impl Renderer {
                 } else {
                     0..self.coarse_start
                 };
-                // Instances are in sewing order. Let later stitches cover
-                // earlier ones even where their estimated heights intersect.
+                // Sewing order only breaks ties at equal surface depth.
                 pass.draw_indexed(range, 0, 0..count);
             }
         }
@@ -290,6 +316,7 @@ struct Target {
     size: [u32; 2],
     color: wgpu::TextureView,
     height: wgpu::TextureView,
+    depth: wgpu::TextureView,
     shadow_inputs: wgpu::BindGroup,
 }
 
@@ -349,6 +376,7 @@ impl Target {
             size,
             color,
             height,
+            depth: make_view(DEPTH, wgpu::TextureUsages::empty()),
             shadow_inputs,
         }
     }
@@ -366,7 +394,7 @@ fn later_fill_covers_higher_underlay_only_at_the_crossing() {
         return;
     };
     let mut renderer = Renderer::new(&gpu);
-    renderer.prepare(&gpu, || Scene {
+    renderer.prepare(&gpu, 0.18, || Scene {
         bounds: Rect::from_center_size(Default::default(), Vec2::splat(2.0)),
         counts: vec![0, 1, 2],
         stitches: vec![
@@ -395,9 +423,25 @@ fn later_fill_covers_higher_underlay_only_at_the_crossing() {
         solo: u32::MAX,
     };
     renderer.draw(&gpu, Vec2::splat(32.0), view, 2);
-    // Read the central row of the supersampled canvas.
     let target = renderer.target.as_ref().unwrap();
     let [width, height] = target.size;
+    let pixels = read_row(&gpu, target, height / 2);
+    let pixel = |x: u32| &pixels[x as usize * 4..][..4];
+    let exposed = pixel(width / 4);
+    let covered = pixel(width / 2);
+    assert!(
+        exposed[0] > exposed[2],
+        "expected red underlay, got {exposed:?}"
+    );
+    assert!(
+        covered[2] > covered[0],
+        "expected blue fill, got {covered:?}"
+    );
+}
+
+#[cfg(test)]
+fn read_row(gpu: &RenderState, target: &Target, y: u32) -> Vec<u8> {
+    let [width, _] = target.size;
     let row = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: u64::from(width) * 4,
@@ -405,7 +449,7 @@ fn later_fill_covers_higher_underlay_only_at_the_crossing() {
         mapped_at_creation: false,
     });
     let mut src = target.color.texture().as_image_copy();
-    src.origin.y = height / 2;
+    src.origin.y = y;
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     encoder.copy_texture_to_buffer(
         src,
@@ -424,15 +468,64 @@ fn later_fill_covers_higher_underlay_only_at_the_crossing() {
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
     let pixels = row.slice(..).get_mapped_range();
-    let pixel = |x: u32| &pixels[x as usize * 4..][..4];
-    let exposed = pixel(width / 4);
-    let covered = pixel(width / 2);
-    assert!(
-        exposed[0] > exposed[2],
-        "expected red underlay, got {exposed:?}"
-    );
-    assert!(
-        covered[2] > covered[0],
-        "expected blue fill, got {covered:?}"
-    );
+    pixels.to_vec()
+}
+
+#[test]
+fn near_thread_occludes_later_thread_when_viewed_from_the_side() {
+    let Some(gpu) = super::super::tests::preview_gpu() else {
+        return;
+    };
+    let mut renderer = Renderer::new(&gpu);
+    // Parallel threads with no physical crossing. At grazing angles their
+    // silhouettes overlap, and orbiting 180 degrees swaps the nearer one.
+    renderer.prepare(&gpu, 0.18, || Scene {
+        bounds: Rect::from_center_size(Default::default(), Vec2::splat(2.0)),
+        counts: vec![0, 1, 2],
+        stitches: vec![
+            Stitch {
+                ends: [-1.0, -0.21, 1.0, -0.21],
+                lift: [0.0; 3],
+                color: [255, 0, 0, 255],
+                source_thread: 0,
+            },
+            Stitch {
+                ends: [-1.0, 0.21, 1.0, 0.21],
+                lift: [0.0; 3],
+                color: [0, 0, 255, 255],
+                source_thread: 1,
+            },
+        ],
+    });
+    for direction in [1.0, -1.0] {
+        let (sin, cos) = 70_f32.to_radians().sin_cos();
+        let view = View {
+            focus: [0.0; 2],
+            half_extent: [1.0; 2],
+            right: [direction, 0.0],
+            tilt: [sin, cos],
+            cloth: [0.5; 3],
+            radius: 0.18,
+            light: [0.8, 0.0, 0.6],
+            solo: u32::MAX,
+        };
+        // Check each thread alone first to prove both cover this pixel.
+        for (solo, red) in [(0, true), (1, false), (u32::MAX, direction > 0.0)] {
+            renderer.draw(&gpu, Vec2::splat(32.0), View { solo, ..view }, 2);
+            let target = renderer.target.as_ref().unwrap();
+            // Midway between projected axes at the crown of both threads.
+            let y = ((1.0 - view.radius * 0.71 * sin) * target.size[1] as f32 * 0.5) as u32;
+            let pixels = read_row(&gpu, target, y);
+            let center = target.size[0] as usize / 2 * 4;
+            let rgb = &pixels[center..center + 3];
+            assert!(
+                if red {
+                    rgb[0] > rgb[2]
+                } else {
+                    rgb[2] > rgb[0]
+                },
+                "orbit {direction}, solo {solo}, got {rgb:?}"
+            );
+        }
+    }
 }

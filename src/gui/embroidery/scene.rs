@@ -56,39 +56,56 @@ impl Scene {
         }
         if scene.stitches.is_empty() {
             scene.bounds = Rect::from_center_size(Pos2::ZERO, Vec2::splat(10.0));
-        } else {
-            layer_stitches(&mut scene.stitches, scene.bounds);
         }
         scene
     }
-}
 
-/// Approximate the pile of compressed thread under each third of a stitch.
-/// Count a crossing once per cell and skip shared needle holes. The grid is
-/// bounded even for a file with very long jumps between embroidered regions.
-fn layer_stitches(stitches: &mut [Stitch], bounds: Rect) {
-    let cell = 0.2_f32.max(bounds.size().max_elem() / 2048.0);
-    let width = (bounds.width() / cell).ceil() as usize + 1;
-    let height = (bounds.height() / cell).ceil() as usize + 1;
-    let mut layers = vec![0u8; width * height];
-    for stitch in stitches {
-        let [x, y, u, v] = stitch.ends;
-        let start = pos2(x, y) - bounds.min;
-        let delta = Vec2::new(u - x, v - y);
-        let samples = (delta.length() / (cell * 0.6)).ceil() as usize;
-        let mut last = None;
-        for i in 1..samples {
-            let t = i as f32 / samples as f32;
-            let p = (start + delta * t) / cell;
-            let index = p.y.round() as usize * width + p.x.round() as usize;
-            if last == Some(index) {
-                continue;
+    /// Resolve crossings once before upload. Read the entire footprint
+    /// before writing it so a thread can never raise itself.
+    pub(super) fn layer_stitches(&mut self, radius: f32) {
+        // Leave room for the crown and tube radius below the 1 mm clip plane.
+        const MAX_LIFT: f32 = 0.65;
+        let bounds = self.bounds;
+        let cell = 0.2_f32.max(bounds.size().max_elem() / 2048.0);
+        let width = (bounds.width() / cell).ceil() as usize + 1;
+        let height = (bounds.height() / cell).ceil() as usize + 1;
+        let mut pile = vec![0.0_f32; width * height];
+        for stitch in &mut self.stitches {
+            let [x, y, u, v] = stitch.ends;
+            let start = pos2(x, y) - bounds.min;
+            let delta = Vec2::new(u - x, v - y);
+            let samples = (delta.length() / (cell * 0.6)).ceil() as usize;
+            // Skip shared needle holes. Match the smooth blend between
+            // lift controls in thread_vertex, including its flat ends.
+            let footprint = (1..samples).map(|i| {
+                let t = i as f32 / samples as f32;
+                let p = (start + delta * t) / cell;
+                let index = p.y.round() as usize * width + p.x.round() as usize;
+                let edge = if t < 0.5 { 0 } else { 2 };
+                let f = ((t.min(1.0 - t) - 0.08) / 0.42).clamp(0.0, 1.0);
+                let mid = f * f * (3.0 - 2.0 * f);
+                // Express the changing crown in lift units. The constant
+                // tube radius cancels when comparing two thread surfaces.
+                let crown = radius * 0.38 * (4.0 * t * (1.0 - t)) / 0.88;
+                (index, edge, mid, crown)
+            });
+            let lift = &mut stitch.lift;
+            for (index, edge, mid, crown) in footprint.clone() {
+                let a = 1.0 - mid;
+                let gap = pile[index] - (crown + a * lift[edge] + mid * lift[1]);
+                if gap > 0.0 {
+                    // Smallest adjustment of the two controls that clears
+                    // this crossing. Limit the pile of densely packed fills.
+                    let correction = gap / (a * a + mid * mid);
+                    lift[edge] = (lift[edge] + a * correction).min(MAX_LIFT);
+                    lift[1] = (lift[1] + mid * correction).min(MAX_LIFT);
+                }
             }
-            last = Some(index);
-            let n = &mut layers[index];
-            let lift = &mut stitch.lift[i * 3 / samples];
-            *lift = lift.max(*n as f32 * 0.115);
-            *n = (*n + 1).min(5);
+            for (index, edge, mid, crown) in footprint {
+                let support = (1.0 - mid) * lift[edge] + mid * lift[1];
+                let clearance = 0.115_f32.min((MAX_LIFT - support) * 0.5);
+                pile[index] = pile[index].max(crown + support + clearance);
+            }
         }
     }
 }
@@ -126,7 +143,8 @@ mod tests {
         let report = validate_generated_shv(&bytes).unwrap();
         let (mut design, steps) = decode_stitch_path(&bytes, &report);
         design.threads = source.threads;
-        let scene = Scene::build(&design, &steps, &[2, 4]);
+        let mut scene = Scene::build(&design, &steps, &[2, 4]);
+        scene.layer_stitches(0.18);
         // Each jump includes a trim. The repeated stitch and final return
         // to the origin also advance playback without creating geometry.
         assert_eq!(scene.counts, [0, 0, 0, 1, 1, 1, 1, 2, 2, 2]);
@@ -141,6 +159,29 @@ mod tests {
         assert_eq!(b.color, [235, 0, 0, 255]);
         assert_eq!(a.lift, [0.0; 3]);
         assert!(b.lift[1] > 0.0);
+    }
+
+    #[test]
+    fn a_raised_span_supports_a_later_crossing_in_a_different_cell() {
+        let line = |ends| super::Stitch {
+            ends,
+            lift: [0.0; 3],
+            color: [0; 4],
+            source_thread: 0,
+        };
+        let mut scene = Scene {
+            bounds: Rect::from_center_size(Pos2::ZERO, Vec2::splat(6.0)),
+            counts: vec![0, 1, 2, 3],
+            stitches: vec![
+                line([-0.2, -3.0, -0.2, 3.0]),
+                line([-3.0, 0.0, 3.0, 0.0]),
+                line([0.2, -3.0, 0.2, 3.0]),
+            ],
+        };
+        scene.layer_stitches(0.18);
+        let bridge = scene.stitches[1].lift[1];
+        assert!(bridge > 0.1);
+        assert!(scene.stitches[2].lift[1] > bridge + 0.08);
     }
 
     #[test]

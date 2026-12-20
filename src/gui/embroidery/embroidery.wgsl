@@ -21,8 +21,9 @@ fn project(p: vec3f) -> vec4f {
     let d = p.xy - view.focus;
     let xy = vec2f(dot(d, view.right),
         dot(d, perpendicular(view.right)) * view.tilt.y + p.z * view.tilt.x);
-    // Put the near clipping plane at the cloth. Negative heights disappear
-    // into needle holes. Above the cloth, retain height for contact shadows.
+    // Along each orthographic ray, height increases toward the camera
+    // (cos(tilt) > 0). Greater depth wins, with the cloth at zero. Using
+    // millimetres also clips buried ends and preserves contact-shadow height.
     return vec4f(xy / view.half_extent, p.z, 1.0);
 }
 

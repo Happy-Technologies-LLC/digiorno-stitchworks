@@ -478,6 +478,9 @@ pub struct SvgElementSummary {
     pub(crate) compound: bool,
     #[serde(skip)]
     pub(crate) endpoints: Option<[(i32, i32); 2]>,
+    /// Selectable centerline ends, independent of the actual sewn route.
+    #[serde(skip)]
+    pub(crate) satin_ends: Option<[(i32, i32); 2]>,
 }
 
 #[derive(Debug, Clone)]
@@ -735,6 +738,7 @@ pub fn compile_svg_str(
     }
 
     let mut outputs: Vec<PlannedOutput> = Vec::with_capacity(work_items.len());
+    let mut satin_ends = vec![None; work_items.len()];
     let mut endpoints: Vec<Option<[Pt; 2]>> = vec![None; work_items.len()];
     let mut record_stitch = |index: usize, p: Pt| {
         endpoints[index].get_or_insert([p, p])[1] = p;
@@ -746,7 +750,11 @@ pub fn compile_svg_str(
             .filter(|_| {
                 matches!(
                     item.effective_kind,
-                    StitchKindChoice::Running | StitchKindChoice::Bean | StitchKindChoice::Tatami
+                    StitchKindChoice::Running
+                        | StitchKindChoice::Bean
+                        | StitchKindChoice::Tatami
+                        | StitchKindChoice::SatinLine
+                        | StitchKindChoice::SatinColumn
                 )
             })
             .and_then(|ov| ov.start_mm)
@@ -758,12 +766,10 @@ pub fn compile_svg_str(
     let mut idx = 0usize;
     while idx < work_items.len() {
         // Group contiguous same-color satin items into a single connected auto-route batch.
-        if recipe.underpath_routing
-            && matches!(
-                work_items[idx].effective_kind,
-                StitchKindChoice::SatinColumn | StitchKindChoice::SatinLine
-            )
-        {
+        if matches!(
+            work_items[idx].effective_kind,
+            StitchKindChoice::SatinColumn | StitchKindChoice::SatinLine
+        ) {
             let batch_color = work_items[idx].effective_color;
             let mut batch_cols: Vec<satin::PreparedSatin> = Vec::new();
             let mut j = idx;
@@ -776,8 +782,28 @@ pub fn compile_svg_str(
                 )
             {
                 let ov = recipe.elements.get(&work_items[j].element.id);
-                let cols_for_j = prepare_item_satin_columns(&work_items[j].element, work_items[j].effective_kind, ov, min_stitch_mm);
-                if cols_for_j.is_empty() {
+                let pinned = ov.is_some_and(|o| o.start_mm.is_some() || o.end_mm.is_some());
+                // A pinned object must not be split or traversed by the
+                // touching-column graph of its neighbors.
+                if pinned && j != idx {
+                    break;
+                }
+                let mut cols_for_j = prepare_item_satin_columns(
+                    &work_items[j].element,
+                    work_items[j].effective_kind,
+                    ov,
+                    min_stitch_mm,
+                );
+                if let [col] = cols_for_j.as_mut_slice() {
+                    satin_ends[j] = col.open_ends();
+                    if satin_ends[j].is_some()
+                        && let Some(ov) = ov
+                    {
+                        col.pins =
+                            [ov.start_mm, ov.end_mm].map(|pin| pin.map(|[x, y]| Pt::new(x, y)));
+                    }
+                }
+                if cols_for_j.is_empty() || (!recipe.underpath_routing && !pinned) {
                     break;
                 }
                 for mut c in cols_for_j {
@@ -785,6 +811,9 @@ pub fn compile_svg_str(
                     batch_cols.push(c);
                 }
                 j += 1;
+                if pinned {
+                    break;
+                }
             }
 
             if !batch_cols.is_empty() && j > idx {
@@ -829,6 +858,7 @@ pub fn compile_svg_str(
                                 thread_stop: None,
                                 compound: false,
                                 endpoints: None,
+                                satin_ends: None,
                                 stitch_range: None,
                                 is_standalone_lettering: work_items[k].is_standalone_lettering,
                             },
@@ -1032,6 +1062,7 @@ pub fn compile_svg_str(
                             thread_stop: threads.len().checked_sub(1),
                             compound: false,
                             endpoints: None,
+                            satin_ends: None,
                             stitch_range: (de > ds).then_some((ds, de)),
                             is_standalone_lettering: item_k.is_standalone_lettering,
                         },
@@ -1099,6 +1130,7 @@ pub fn compile_svg_str(
                     thread_stop: None,
                     compound: false,
                     endpoints: None,
+                    satin_ends: None,
                     stitch_range: None,
                     is_standalone_lettering: item.is_standalone_lettering,
                 },
@@ -1259,6 +1291,7 @@ pub fn compile_svg_str(
                 thread_stop: threads.len().checked_sub(1),
                 compound: item.element.subpaths_mm.len() > 1,
                 endpoints: None,
+                satin_ends: None,
                 stitch_range: (elem_drawn_end > elem_drawn_start)
                     .then_some((elem_drawn_start, elem_drawn_end)),
                 is_standalone_lettering: item.is_standalone_lettering,
@@ -1342,7 +1375,9 @@ pub fn compile_svg_str(
     let elements = outputs
         .into_iter()
         .zip(endpoints)
-        .map(|(mut out, pair)| {
+        .zip(satin_ends)
+        .map(|((mut out, pair), ends)| {
+            out.summary_base.satin_ends = ends.map(|pts| pts.map(to_units));
             out.summary_base.endpoints = pair.map(|pts| pts.map(to_units));
             if let Some([min_x, min_y, max_x, max_y]) = out.raw_bounds_mm {
                 let (x0, y0) = to_units(Pt::new(min_x, min_y));
@@ -2352,6 +2387,39 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pinned_satin_keeps_both_ends_when_touching_other_columns() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="40mm" viewBox="0 0 50 40">
+          <g fill="none" stroke="#0000ff" stroke-width="1.6">
+            <path id="left" d="M5 5V25"/>
+            <path id="bar" d="M5 14H35 M5 16H35 M20 14V16"/>
+            <path id="right" d="M35 5V25"/>
+            <circle id="ring" cx="43" cy="15" r="4"/>
+          </g>
+        </svg>"##;
+        for underpath_routing in [true, false] {
+            let mut recipe = SvgStitchRecipe {
+                underpath_routing,
+                ..Default::default()
+            };
+            let bar = recipe.elements.entry("bar".into()).or_default();
+            bar.start_mm = Some([35., 15.]);
+            bar.end_mm = Some([35., 15.]);
+            let report = compile_svg_str(svg, "pins", &LoadOptions::default(), &recipe).unwrap();
+            let el = &report.elements[1];
+            assert_eq!(el.effective_kind, StitchKindChoice::SatinColumn);
+            assert!(el.satin_ends.is_some());
+            assert!(report.elements[0].satin_ends.is_some());
+            assert!(report.elements[3].satin_ends.is_none());
+            for (x, y) in el.endpoints.unwrap() {
+                let [a, _] = report.page_mm([x as f32, y as f32]);
+                assert!((a - 35.).abs() < 0.1, "wrong satin end at {a}");
+            }
+            let shv = crate::shv::build_shv(&report.design, &Default::default()).unwrap();
+            crate::shv::validate_generated_shv(&shv).unwrap();
         }
     }
 

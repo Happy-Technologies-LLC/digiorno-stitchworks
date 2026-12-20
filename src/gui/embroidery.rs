@@ -133,7 +133,8 @@ impl Preview {
             return;
         };
         let renderer = self.renderer.get_or_insert_with(|| Renderer::new(gpu));
-        let bounds = renderer.prepare(gpu, || {
+        let radius = self.width * 0.5;
+        let bounds = renderer.prepare(gpu, radius, || {
             Scene::build(design, params.stitch_steps, params.thread_indices)
         });
         // Leave extra space at the bottom for the two-row playback controls.
@@ -154,7 +155,7 @@ impl Preview {
             right: self.camera.right().into(),
             tilt: [sin, cos],
             cloth: self.cloth.to_array().map(|c| c as f32 / 255.0),
-            radius: self.width * 0.5,
+            radius,
             light: [light.x * 0.8, light.y * 0.8, 0.6],
             solo: params.solo_thread.map_or(u32::MAX, |i| i as u32),
         };

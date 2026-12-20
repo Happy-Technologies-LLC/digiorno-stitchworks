@@ -26,12 +26,20 @@ pub(crate) struct AttributedMove {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedSatin {
+    pub pins: [Option<Pt>; 2],
     pub owner_idx: usize,
     pub pairs: Vec<SatinPair>,
     pub is_closed: bool,
     pub max_stitch_length_mm: f64,
     pub underlay: UnderlayMode,
     pub min_stitch_mm: f64,
+}
+
+impl PreparedSatin {
+    pub fn open_ends(&self) -> Option<[Pt; 2]> {
+        let ends = [self.pairs.first()?.mid(), self.pairs.last()?.mid()];
+        (!self.is_closed && ends[0].dist(ends[1]) > 0.35).then_some(ends)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +125,7 @@ pub(crate) fn prepare_satin_column(input: &SatinColumnInput) -> Option<PreparedS
         input.reverse_rails,
     )?;
     Some(PreparedSatin {
+        pins: [None; 2],
         owner_idx: input.owner_idx,
         pairs,
         is_closed,
@@ -670,25 +679,22 @@ fn emit_satin_underlay(
 ) {
     let effective = effective_satin_underlay(pairs, underlay);
 
-    let emit_center_forward = |out: &mut Vec<EmittedMove>| {
-        let mids: Vec<Pt> = pairs.iter().map(|p| p.a_raw.lerp(p.b_raw, 0.5)).collect();
-        let resampled = running::resample_polyline_with_corners(&mids, false, 2.0, min_stitch_mm);
-        for &p in &resampled {
-            if let Some(prev) = out.iter().rev().find_map(|m| match m {
-                EmittedMove::Stitch(q) => Some(*q),
-                _ => None,
-            }) {
-                emit_split_throw(prev, p, 0, max_stitch_length_mm, out);
-            }
-            out.push(EmittedMove::Stitch(p));
-        }
-        resampled
-    };
-
     let emit_center = |out: &mut Vec<EmittedMove>| {
-        let resampled = emit_center_forward(out);
-        for &p in resampled.iter().rev().skip(1) {
-            out.push(EmittedMove::Stitch(p));
+        let resampled = emit_satin_underpath(pairs, min_stitch_mm, max_stitch_length_mm, out);
+        // A closed walk already finishes at the seam. On a through
+        // route, stagger return penetrations between outbound stitches.
+        if is_closed_ring(&resampled, 0.35) {
+            return;
+        }
+        for pair in resampled.windows(2).rev() {
+            let mid = pair[0].lerp(pair[1], 0.5);
+            if let Some(EmittedMove::Stitch(prev)) = out.last().copied() {
+                if prev.dist(mid) < min_stitch_mm {
+                    continue;
+                }
+                emit_split_throw(prev, mid, 0, max_stitch_length_mm, out);
+            }
+            out.push(EmittedMove::Stitch(mid));
         }
     };
 
@@ -742,7 +748,7 @@ fn emit_satin_underlay(
         }
         if zig_pairs.len() >= 2 {
             // Walk center out start -> end first so zigzag backward never jumps over the column.
-            let _ = emit_center_forward(out);
+            let _ = emit_satin_underpath(pairs, min_stitch_mm, max_stitch_length_mm, out);
             let mut prev_z: Option<Pt> = out.iter().rev().find_map(|m| match m {
                 EmittedMove::Stitch(q) => Some(*q),
                 _ => None,
@@ -822,14 +828,14 @@ fn emit_satin_underpath(
     min_stitch_mm: f64,
     max_stitch_length_mm: f64,
     moves: &mut Vec<EmittedMove>,
-) {
-    let track: Vec<Pt> = pairs.iter().map(|p| p.a_raw.lerp(p.b_raw, 0.46)).collect();
-    let resampled = running::resample_polyline_with_corners(&track, false, 1.9, min_stitch_mm);
+) -> Vec<Pt> {
+    let track: Vec<Pt> = pairs.iter().map(|p| p.mid()).collect();
+    let resampled = running::resample_polyline_with_corners(&track, false, 2.0, min_stitch_mm);
     let mut prev_pt = moves.iter().rev().find_map(|m| match m {
         EmittedMove::Stitch(p) => Some(*p),
         _ => None,
     });
-    for p in resampled {
+    for &p in &resampled {
         if let Some(prev) = prev_pt {
             if prev.dist(p) < 0.08 {
                 continue;
@@ -839,6 +845,7 @@ fn emit_satin_underpath(
         moves.push(EmittedMove::Stitch(p));
         prev_pt = Some(p);
     }
+    resampled
 }
 
 fn sew_satin_segment(
@@ -1126,6 +1133,10 @@ pub(crate) fn auto_route_satin_columns(
             let rd = pi.rung_dist(pj);
             let md = pi.mid().dist(pj.mid());
             let touch_lim = pi.half_w() + pj.half_w() + 0.65;
+            // Keep the two selectable ends of a short pinned column distinct.
+            if i / 2 == j / 2 && work_cols[segments[i / 2].input_order].pins != [None; 2] {
+                continue;
+            }
             if rd > 0.55 || md > touch_lim {
                 continue;
             }
@@ -1283,7 +1294,7 @@ pub(crate) fn auto_route_satin_columns(
             let (u, v) = (seg.u_node, seg.v_node);
             let step_cost = |d: f64| -> (usize, usize, f64) {
                 if d > trim_distance_mm {
-                    (1, 1, 0.0)
+                    (1, 1, d)
                 } else if d > 1.3 {
                     (0, 1, d)
                 } else {
@@ -1306,17 +1317,48 @@ pub(crate) fn auto_route_satin_columns(
                     end_hint.map(|eh| ep.dist(eh))
                 }
             };
-            let in_f = needle_now.map_or((0, 0, 0.0), |cp| step_cost(node_positions[u].dist(cp)));
-            let in_r = needle_now.map_or((0, 0, 0.0), |cp| step_cost(node_positions[v].dist(cp)));
-            let out_f = out_dist(v).map_or((0, 0, 0.0), step_cost);
-            let out_r = out_dist(u).map_or((0, 0, 0.0), step_cost);
-            let fwd_cost = (in_f.0 + out_f.0, in_f.1 + out_f.1, in_f.2 + out_f.2);
-            let rev_cost = (in_r.0 + out_r.0, in_r.1 + out_r.1, in_r.2 + out_r.2 + 0.25);
-            let prefer_rev = rev_cost.0 < fwd_cost.0
-                || (rev_cost.0 == fwd_cost.0
-                    && (rev_cost.1 < fwd_cost.1
-                        || (rev_cost.1 == fwd_cost.1 && rev_cost.2 < fwd_cost.2)));
-            if prefer_rev { (v, u) } else { (u, v) }
+            let [start_pin, end_pin] = work_cols[seg.input_order].pins.map(|pin| {
+                pin.map(|p| {
+                    if p.dist(node_positions[v]) < p.dist(node_positions[u]) {
+                        v
+                    } else {
+                        u
+                    }
+                })
+            });
+            // Equal start and root makes the existing branch walker lay
+            // one hidden center run out and sew the satin on the way back.
+            let center_walk =
+                effective_satin_underlay(&seg.pairs, seg.underlay) == UnderlayMode::CenterWalk;
+            let allow_return = center_walk || (start_pin.is_some() && start_pin == end_pin);
+            let cost = |(entry, exit): (usize, usize)| {
+                let incoming =
+                    needle_now.map_or((0, 0, 0.0), |p| step_cost(p.dist(node_positions[entry])));
+                let outgoing = out_dist(exit).map_or((0, 0, 0.0), step_cost);
+                let retrace = if center_walk && entry != exit {
+                    seg.len_mm
+                } else {
+                    0.0
+                };
+                (
+                    incoming.0 + outgoing.0,
+                    incoming.1 + outgoing.1,
+                    incoming.2 + outgoing.2 + retrace,
+                )
+            };
+            [(u, u), (v, v), (u, v), (v, u)]
+                .into_iter()
+                .filter(|&(a, b)| {
+                    (a != b || allow_return)
+                        && start_pin.is_none_or(|p| p == a)
+                        && end_pin.is_none_or(|p| p == b)
+                })
+                .min_by(|&a, &b| {
+                    let (ta, ja, da) = cost(a);
+                    let (tb, jb, db) = cost(b);
+                    (ta, ja).cmp(&(tb, jb)).then_with(|| da.total_cmp(&db))
+                })
+                .unwrap()
         } else {
             let v_start = if let Some(cp) = needle_now {
                 *cvs.iter()
@@ -1817,6 +1859,49 @@ mod tests {
             min_stitch_mm: 0.35,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn center_walk_routes_all_four_ways_and_staggers_the_return() {
+        let ends = [Pt::new(0.0, 0.0), Pt::new(16.0, 0.0)];
+        let mut col = make_bar_satin(0, ends[0], ends[1], 1.6);
+        let route = |c: &PreparedSatin, start, end| {
+            auto_route_satin_columns(std::slice::from_ref(c), start, end, 3.0, true)
+                .into_iter()
+                .map(|m| match m.mv {
+                    EmittedMove::Stitch(p) => p,
+                    _ => panic!("unexpected travel within a single column"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let default = route(&col, None, None);
+        assert_eq!(default[0].x, 0.0);
+        assert_eq!(default.last().unwrap().x, 0.0);
+        for a in 0..2 {
+            for b in 0..2 {
+                col.pins = [None; 2];
+                let automatic = route(&col, Some(ends[a]), Some(ends[b]));
+                col.pins = [Some(ends[a]), Some(ends[b])];
+                let pinned = route(&col, Some(ends[1 - a]), Some(ends[1 - b]));
+                assert_eq!(automatic, pinned);
+                assert_eq!(pinned[0].x, ends[a].x);
+                assert_eq!(pinned.last().unwrap().x, ends[b].x);
+                let first_top = pinned.iter().position(|p| p.y.abs() > 0.5).unwrap();
+                assert_eq!(pinned[first_top].x, ends[1 - b].x);
+                let walk = &pinned[..first_top];
+                for (i, p) in walk.iter().enumerate() {
+                    assert!(walk[..i].iter().all(|q| p.dist(*q) > 0.1));
+                }
+                if a == b {
+                    assert!(
+                        walk.windows(2)
+                            .all(|w| (w[1].x - w[0].x) * (ends[1 - a].x - ends[a].x) > 0.0)
+                    );
+                } else {
+                    assert!(pinned.len() > default.len());
+                }
+            }
+        }
     }
 
     #[test]

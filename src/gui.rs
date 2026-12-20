@@ -3075,7 +3075,17 @@ impl Designer1App {
                 && editable_route(el)
             {
                 ui.horizontal_wrapped(|ui| {
-                    if el.effective_kind == StitchKindChoice::Tatami {
+                    if el.satin_ends.is_some() {
+                        ui.small("Drag S and E to either end of the satin.");
+                        if ov.start_mm.is_some() && ui.small_button("Auto start").clicked() {
+                            ov.start_mm = None;
+                            changed = true;
+                        }
+                        if ov.end_mm.is_some() && ui.small_button("Auto end").clicked() {
+                            ov.end_mm = None;
+                            changed = true;
+                        }
+                    } else if el.effective_kind == StitchKindChoice::Tatami {
                         ui.small("Drag start and end to guide fill routing.");
                     } else if el.compound {
                         ui.small("Drag the first and last path endpoints.");
@@ -6739,10 +6749,11 @@ struct CanvasAction {
 }
 
 fn editable_route(el: &SvgElementSummary) -> bool {
-    matches!(
-        el.effective_kind,
-        StitchKindChoice::Running | StitchKindChoice::Bean | StitchKindChoice::Tatami
-    )
+    el.satin_ends.is_some()
+        || matches!(
+            el.effective_kind,
+            StitchKindChoice::Running | StitchKindChoice::Bean | StitchKindChoice::Tatami
+        )
 }
 
 fn draw_route_handles(
@@ -6790,7 +6801,7 @@ fn draw_route_handles(
     };
     let Some([a, b]) = el.endpoints else { return };
     let fill = el.effective_kind == StitchKindChoice::Tatami;
-    let independent = fill || el.compound;
+    let independent = fill || el.compound || el.satin_ends.is_some();
     let single = !independent && a == b;
     let start = map(a.0, a.1);
     let end = map(b.0, b.1);
@@ -6814,6 +6825,8 @@ fn draw_route_handles(
         let handle = anchor + offset;
         let hit = Rect::from_center_size(handle, Vec2::splat(24.0)).intersect(rect);
         let label = match (single, exit, fill) {
+            (_, true, _) if el.satin_ends.is_some() => "Drag to pin the satin exit",
+            (_, false, _) if el.satin_ends.is_some() => "Drag to pin the satin entry",
             (_, true, false) if el.compound => "Drag to set the last path’s exit",
             (_, false, false) if el.compound => "Drag to set the first path’s entry",
             (true, _, _) => "Drag to move the loop start and end",
@@ -6833,9 +6846,27 @@ fn draw_route_handles(
         let pos = if (drag.dragged() || drag.drag_stopped())
             && let Some(pos) = drag.interact_pointer_pos()
         {
+            if let Some(ends) = el.satin_ends {
+                for (x, y) in ends {
+                    painter.circle_stroke(
+                        map(x, y),
+                        12.0,
+                        Stroke::new(2.0, params.theme.accent_fill),
+                    );
+                }
+            }
             if drag.drag_stopped() && rect.contains(pos) {
                 let mut target = unmap(pos);
-                if !independent && !single {
+                if let Some(ends) = el.satin_ends {
+                    let [x, y] = target;
+                    let dist = |(u, v): (i32, i32)| (x - u as f32).hypot(y - v as f32);
+                    let p = if dist(ends[0]) <= dist(ends[1]) {
+                        ends[0]
+                    } else {
+                        ends[1]
+                    };
+                    target = [p.0 as f32, p.1 as f32];
+                } else if !independent && !single {
                     // Open paths have exactly two possible orientations.
                     let reverse =
                         pos.distance(anchor) > pos.distance(if exit { start } else { end });
@@ -8477,18 +8508,7 @@ mod tests {
         assert!(app.stashed_folder.is_none());
     }
 
-    #[test]
-    fn stitcher_drags_loop_handle_and_order_without_panning() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("objects.svg");
-        fs::write(&path, r##"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
-            <path id="loop" d="M 5 5 H 25 V 25 H 5 Z" fill="none" stroke="#ff0000" stroke-width="0.4"/>
-            <rect id="fill" x="30" y="5" width="20" height="20" fill="#0000ff"/>
-        </svg>"##).unwrap();
-        let mut app = Designer1App::default();
-        app.open_path(path.clone());
-        let threads = &mut app.design.as_mut().unwrap().threads;
-        threads[0] = threads[0].with_shv_override(3).unwrap();
+    fn drag_stitcher(app: &mut Designer1App, from: &str, to: &str, offset: Vec2) {
         app.inspector_tab = InspectorTab::Stitcher;
         app.embroidery.enabled = false;
         let ctx = egui::Context::default();
@@ -8517,21 +8537,56 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing {label}"))
         };
-        let mut drag = |a, b| {
-            let button = |pos, pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            };
-            frame(vec![egui::Event::PointerMoved(a), button(a, true)]);
-            frame(vec![egui::Event::PointerMoved(b)]);
-            frame(vec![button(b, false)]);
+        let a = locate(from);
+        let b = locate(to) + offset;
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
         };
-        let start = locate("S");
-        drag(start, start + Vec2::new(90.0, 0.0));
-        let grip = |i| locate(&format!("{} {i}", icons::DOTS_SIX_VERTICAL));
-        drag(grip(1), grip(2));
+        frame(vec![egui::Event::PointerMoved(a), button(a, true)]);
+        frame(vec![egui::Event::PointerMoved(b)]);
+        frame(vec![button(b, false)]);
+    }
+
+    #[test]
+    fn satin_handles_snap_independently_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("satin.svg");
+        fs::write(&path, r##"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
+            <path id="bar" d="M 10 20 H 40" fill="none" stroke="#ff0000" stroke-width="1.6"/>
+        </svg>"##).unwrap();
+        let mut app = Designer1App::default();
+        app.open_path(path.clone());
+        app.path_view.hoop_preset = HoopPreset::Standard100;
+        drag_stitcher(&mut app, "S", "S", Vec2::new(0.0, 20.0));
+        drag_stitcher(&mut app, "E", "E", Vec2::new(210.0, 0.0));
+        assert!(app.error.is_none(), "{:?}", app.error);
+        let report = compile_svg_file(&path, &app.load_options(), None).unwrap();
+        let ov = &report.recipe.elements["bar"];
+        assert!((ov.start_mm.unwrap()[0] - 10.0).abs() < 0.1);
+        assert!((ov.end_mm.unwrap()[0] - 40.0).abs() < 0.1);
+        let [start, end] = report.elements[0].endpoints.unwrap();
+        assert!(end.0 - start.0 > 290);
+        assert_eq!(app.path_view.pan, Vec2::ZERO);
+    }
+
+    #[test]
+    fn stitcher_drags_loop_handle_and_order_without_panning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("objects.svg");
+        fs::write(&path, r##"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
+            <path id="loop" d="M 5 5 H 25 V 25 H 5 Z" fill="none" stroke="#ff0000" stroke-width="0.4"/>
+            <rect id="fill" x="30" y="5" width="20" height="20" fill="#0000ff"/>
+        </svg>"##).unwrap();
+        let mut app = Designer1App::default();
+        app.open_path(path.clone());
+        let threads = &mut app.design.as_mut().unwrap().threads;
+        threads[0] = threads[0].with_shv_override(3).unwrap();
+        drag_stitcher(&mut app, "S", "S", Vec2::new(90.0, 0.0));
+        let grip = |i| format!("{} {i}", icons::DOTS_SIX_VERTICAL);
+        drag_stitcher(&mut app, &grip(1), &grip(2), Vec2::ZERO);
         assert_eq!(app.path_view.pan, Vec2::ZERO);
         assert!(app.error.is_none(), "{:?}", app.error);
         let saved = crate::svg::load_sidecar_recipe(&path).unwrap().unwrap();
