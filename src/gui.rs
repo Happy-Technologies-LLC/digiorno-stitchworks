@@ -3989,8 +3989,10 @@ impl Designer1App {
                 svg_elements,
                 selected_svg_element: self.selected_svg_element.as_deref(),
                 hovered_svg_element: self.hovered_svg_element.as_deref(),
-                allow_svg_element_pick: self.svg_report.is_some()
-                    && self.inspector_tab == InspectorTab::Stitcher,
+                routing_report: self
+                    .svg_report
+                    .as_ref()
+                    .filter(|_| self.inspector_tab == InspectorTab::Stitcher),
             };
             let prev_backdrop = self.path_view.backdrop;
             let prev_visible = self.visible_stitches;
@@ -4004,18 +4006,12 @@ impl Designer1App {
                 &mut self.stitch_playing,
             );
             self.canvas_hover_mm = action.hover_mm;
-            if let Some((exit, units)) = action.route_target
+            if let Some(override_edit) = action.route_target
                 && let Some(report) = &self.svg_report
                 && let Some(id) = &self.selected_svg_element
             {
                 let mut recipe = report.recipe.clone();
-                let ov = recipe.elements.entry(id.clone()).or_default();
-                let target = Some(report.page_mm(units));
-                if exit {
-                    ov.end_mm = target;
-                } else {
-                    ov.start_mm = target;
-                }
+                recipe.elements.insert(id.clone(), override_edit);
                 self.apply_svg_recipe_edit(recipe);
             }
             if let Some(clicked_id) = action.clicked_svg_element {
@@ -6735,7 +6731,7 @@ struct CanvasViewParams<'a> {
     svg_elements: &'a [SvgElementSummary],
     selected_svg_element: Option<&'a str>,
     hovered_svg_element: Option<&'a str>,
-    allow_svg_element_pick: bool,
+    routing_report: Option<&'a SvgCompileReport>,
 }
 
 #[derive(Default)]
@@ -6745,7 +6741,7 @@ struct CanvasAction {
     jump_stop: Option<isize>,
     set_speed: Option<PlaybackSpeed>,
     clicked_svg_element: Option<String>,
-    route_target: Option<(bool, [f32; 2])>,
+    route_target: Option<crate::svg::ElementOverride>,
 }
 
 fn editable_route(el: &SvgElementSummary) -> bool {
@@ -6764,9 +6760,9 @@ fn draw_route_handles(
     map: impl Fn(i32, i32) -> Pos2,
     unmap: impl Fn(Pos2) -> [f32; 2],
 ) {
-    if !params.allow_svg_element_pick {
+    let Some(report) = params.routing_report else {
         return;
-    }
+    };
     let rect = response.rect;
     if response.clicked()
         && let Some(pos) = response.interact_pointer_pos()
@@ -6792,10 +6788,11 @@ fn draw_route_handles(
         }
     }
 
-    let Some(el) = params
-        .svg_elements
+    let Some((index, el)) = report
+        .elements
         .iter()
-        .find(|e| Some(e.id.as_str()) == params.selected_svg_element && editable_route(e))
+        .enumerate()
+        .find(|(_, e)| Some(e.id.as_str()) == params.selected_svg_element && editable_route(e))
     else {
         return;
     };
@@ -6843,9 +6840,11 @@ fn draw_route_handles(
             )
             .on_hover_and_drag_cursor(CursorIcon::Grab)
             .on_hover_text(label);
-        let pos = if (drag.dragged() || drag.drag_stopped())
-            && let Some(pos) = drag.interact_pointer_pos()
-        {
+        let mut landing = None;
+        let dragging = drag.dragged() || drag.drag_stopped();
+        let key = drag.id.with("route_preview");
+        type Prediction = ([f32; 2], (i32, i32));
+        let pos = if dragging && let Some(pos) = drag.interact_pointer_pos() {
             if let Some(ends) = el.satin_ends {
                 for (x, y) in ends {
                     painter.circle_stroke(
@@ -6855,7 +6854,7 @@ fn draw_route_handles(
                     );
                 }
             }
-            if drag.drag_stopped() && rect.contains(pos) {
+            if rect.contains(pos) {
                 let mut target = unmap(pos);
                 if let Some(ends) = el.satin_ends {
                     let [x, y] = target;
@@ -6873,7 +6872,35 @@ fn draw_route_handles(
                     let p = if reverse { b } else { a };
                     target = [p.0 as f32, p.1 as f32];
                 }
-                action.route_target = Some((exit && independent, target));
+                let mut ov = report
+                    .recipe
+                    .elements
+                    .get(&el.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let pin = Some(report.page_mm(target));
+                if exit && independent {
+                    ov.end_mm = pin;
+                } else {
+                    ov.start_mm = pin;
+                }
+                // Reuse the prediction while the pointer rests or stays on
+                // the same discrete target. Only release changes the recipe.
+                let cached = ui.data(|data| data.get_temp::<Prediction>(key));
+                let snapped = cached
+                    .filter(|(last, _)| !drag.drag_started() && *last == target)
+                    .map(|(_, p)| p)
+                    .or_else(|| {
+                        let point = report.preview_endpoint(index, &ov, exit)?;
+                        ui.data_mut(|data| data.insert_temp(key, (target, point)));
+                        Some(point)
+                    });
+                if let Some((x, y)) = snapped {
+                    landing = Some(map(x, y));
+                }
+                if drag.drag_stopped() {
+                    action.route_target = Some(ov);
+                }
             }
             pos
         } else {
@@ -6884,7 +6911,15 @@ fn draw_route_handles(
         } else {
             Color32::from_rgb(0, 121, 82)
         };
-        painter.line_segment([anchor, pos], Stroke::new(2.0, color));
+        if drag.drag_stopped() {
+            ui.data_mut(|data| data.remove::<Prediction>(key));
+        }
+        if let Some(point) = landing {
+            painter.line_segment([point, pos], Stroke::new(2.0, color));
+            painter.circle(point, 4.0, color, Stroke::new(1.5, Color32::WHITE));
+        } else if !dragging {
+            painter.line_segment([anchor, pos], Stroke::new(2.0, color));
+        }
         painter.circle(
             pos,
             if drag.hovered() { 11.0 } else { 9.5 },
@@ -8510,10 +8545,12 @@ mod tests {
 
     fn drag_stitcher(app: &mut Designer1App, from: &str, to: &str, offset: Vec2) {
         app.inspector_tab = InspectorTab::Stitcher;
-        app.embroidery.enabled = false;
+        app.embroidery.enabled = app.embroidery.gpu.is_some();
         let ctx = egui::Context::default();
         ctx.set_fonts(build_font_definitions());
         app.apply_visuals(&ctx);
+        let sidecar = sidecar_recipe_path(&app.active_svg_path().unwrap());
+        let saved = fs::read(&sidecar).ok();
         let mut frame = |events| {
             ctx.run_ui(
                 egui::RawInput {
@@ -8546,8 +8583,77 @@ mod tests {
             modifiers: Default::default(),
         };
         frame(vec![egui::Event::PointerMoved(a), button(a, true)]);
-        frame(vec![egui::Event::PointerMoved(b)]);
+        frame(vec![egui::Event::PointerMoved(a.lerp(b, 0.35))]);
+        let moving = frame(vec![egui::Event::PointerMoved(b)]);
+        assert_eq!(fs::read(&sidecar).ok(), saved);
         frame(vec![button(b, false)]);
+        if matches!(from, "S" | "E") {
+            // The fixed end of the leader must be the actual stitch after
+            // release, even when the handle label is offset to avoid overlap.
+            let color = if from == "S" {
+                Color32::from_rgb(0, 121, 82)
+            } else {
+                Color32::from_rgb(191, 47, 58)
+            };
+            let leader = |frame: &egui::FullOutput| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::LineSegment { points, stroke }
+                            if stroke.color == color && stroke.width == 2.0 =>
+                        {
+                            Some(*points)
+                        }
+                        _ => None,
+                    })
+                    .expect("missing route leader")
+            };
+            let [predicted, pointer] = leader(&moving);
+            let [actual, _] = leader(&frame(vec![]));
+            assert!(pointer.distance(b) < 1.0);
+            assert!(
+                predicted.distance(actual) < 1.0,
+                "{from}: predicted {predicted:?}, actual {actual:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loop_preview_matches_release_in_tilted_view() {
+        let Some(gpu) = preview_gpu() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loop.svg");
+        fs::write(&path, r##"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
+            <path id="loop" d="M 10 10 H 45 V 30 H 10 Z" fill="none" stroke="#ff0000" stroke-width="0.4"/>
+        </svg>"##).unwrap();
+        let mut app = Designer1App::default();
+        app.embroidery.gpu = Some(gpu);
+        app.open_path(path);
+        let before = app.svg_report.as_ref().unwrap().elements[0].endpoints;
+        drag_stitcher(&mut app, "S", "S", Vec2::new(175.0, 45.0));
+        assert_ne!(
+            before,
+            app.svg_report.as_ref().unwrap().elements[0].endpoints
+        );
+    }
+
+    #[test]
+    fn drag_previews_fill_corners_and_open_path_reversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routes.svg");
+        fs::write(&path, r##"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
+            <rect id="fill" x="10" y="5" width="30" height="20" fill="#0000ff"/>
+            <path id="line" d="M 10 30 H 40" fill="none" stroke="#ff0000" stroke-width="0.4"/>
+        </svg>"##).unwrap();
+        let mut app = Designer1App::default();
+        app.open_path(path.clone());
+        app.path_view.hoop_preset = HoopPreset::Standard100;
+        drag_stitcher(&mut app, "E", "S", Vec2::new(15.0, 15.0));
+        drag_stitcher(&mut app, "S", "S", Vec2::new(95.0, 50.0));
+        app.selected_svg_element = Some("line".into());
+        drag_stitcher(&mut app, "E", "S", Vec2::new(15.0, 15.0));
+        assert!(app.error.is_none(), "{:?}", app.error);
     }
 
     #[test]

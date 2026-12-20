@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub mod font;
@@ -493,9 +494,77 @@ pub struct SvgCompileReport {
     pub elapsed_ms: f64,
     center_mm: [f64; 2],
     units_per_mm: [f64; 2],
+    plan: Arc<StitchPlan>,
+    hints: Arc<[(Option<Pt>, Option<Pt>)]>,
+}
+
+#[derive(Debug)]
+struct StitchPlan {
+    items: Vec<PlannedItem>,
+    options: LoadOptions,
+    min_stitch_mm: f64,
+    trim_distance_mm: f64,
 }
 
 impl SvgCompileReport {
+    /// Predict the actual needle location in the current canvas coordinates.
+    /// The pin itself can lie well outside the sewn path.
+    pub(crate) fn preview_endpoint(
+        &self,
+        index: usize,
+        ov: &ElementOverride,
+        exit: bool,
+    ) -> Option<(i32, i32)> {
+        let item = &self.plan.items[index];
+        let point = if self.elements[index].satin_ends.is_some() {
+            // Pinning can split a connected satin batch and change which rail
+            // is sewn last. Replay the plan only for the two discrete targets.
+            let mut recipe = self.recipe.clone();
+            recipe.elements.insert(item.element.id.clone(), ov.clone());
+            let preview = emit_plan(
+                self.plan.clone(),
+                &recipe,
+                &self.design.name,
+                Vec::new(),
+                Instant::now(),
+            )
+            .ok()?;
+            let (x, y) = preview.elements[index].endpoints?[usize::from(exit)];
+            let [x, y] = preview.page_mm([x as f32, y as f32]);
+            Pt::new(x, y)
+        } else {
+            // Continuous drags need only the selected object and its neighbors'
+            // routing hints. A manual entry supersedes the incoming hint.
+            let (start_hint, end_hint) = self.hints[index];
+            let moves = digitize_element(
+                &item.element,
+                item.effective_kind,
+                Some(ov),
+                item.standalone.as_ref(),
+                self.plan.min_stitch_mm,
+                self.plan.trim_distance_mm,
+                self.recipe.underpath_routing,
+                start_hint,
+                end_hint,
+                &mut Vec::new(),
+            );
+            let moves = sanitize_element_moves(moves, self.plan.min_stitch_mm);
+            let mut stitches = moves.into_iter().filter_map(|m| match m {
+                EmittedMove::Stitch(p) => Some(p),
+                _ => None,
+            });
+            if exit {
+                stitches.next_back()?
+            } else {
+                stitches.next()?
+            }
+        };
+        Some((
+            ((point.x - self.center_mm[0]) * self.units_per_mm[0]).round() as i32,
+            ((point.y - self.center_mm[1]) * self.units_per_mm[1]).round() as i32,
+        ))
+    }
+
     pub(crate) fn page_mm(&self, units: [f32; 2]) -> [f64; 2] {
         std::array::from_fn(|i| self.center_mm[i] + f64::from(units[i]) / self.units_per_mm[i])
     }
@@ -572,7 +641,7 @@ pub fn compile_svg_str(
 
     let parsed = parse::parse_svg(svg_xml)?;
     let (base_cx_mm, base_cy_mm) = compute_content_center_mm(&parsed);
-    let mut warnings = parsed.warnings;
+    let warnings = parsed.warnings;
 
     let trim_distance_mm = if (recipe.trim_distance_mm - default_trim_distance_mm()).abs() < 1e-6 {
         parsed.collapse_len_mm.unwrap_or(recipe.trim_distance_mm)
@@ -724,6 +793,28 @@ pub fn compile_svg_str(
         });
     }
 
+    let plan = Arc::new(StitchPlan {
+        items: work_items,
+        options: options.clone(),
+        min_stitch_mm,
+        trim_distance_mm,
+    });
+    emit_plan(plan, recipe, name, warnings, started)
+}
+
+fn emit_plan(
+    plan: Arc<StitchPlan>,
+    recipe: &SvgStitchRecipe,
+    name: &str,
+    mut warnings: Vec<String>,
+    started: Instant,
+) -> Result<SvgCompileReport> {
+    let work_items = &plan.items;
+    let options = &plan.options;
+    let min_stitch_mm = plan.min_stitch_mm;
+    let trim_distance_mm = plan.trim_distance_mm;
+    let manual_order = !recipe.sewing_order.is_empty();
+    let mut hints = vec![(None, None); work_items.len()];
     let mut threads: Vec<Thread> = Vec::new();
     let mut raw_moves: Vec<RawStreamMove> = Vec::new();
     let mut active_color: Option<Rgb> = None;
@@ -1096,6 +1187,7 @@ pub fn compile_svg_str(
             } else {
                 None
             };
+            hints[idx] = (item_start_hint, item_end_hint);
             digitize_element(
                 &item.element,
                 item.effective_kind,
@@ -1412,6 +1504,8 @@ pub fn compile_svg_str(
                 InputYAxis::Up => unit_scale,
             },
         ],
+        plan,
+        hints: hints.into(),
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
 }
