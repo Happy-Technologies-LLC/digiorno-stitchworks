@@ -1,4 +1,4 @@
-use crate::disk::{DiskExportOptions, export_single_menu_disk};
+use crate::disk::{self, DiskExportOptions};
 use crate::inkstitch::LoadOptions;
 use crate::model::{
     Design, DesignPreflight, DesignStats, InputYAxis, SignatureMode, StitchMetrics, Thread,
@@ -33,7 +33,7 @@ enum Command {
     PreviewSvg(PreviewSvgArgs),
     /// Validate/read back a generated SHV file.
     ValidateShv(ValidateShvArgs),
-    /// Export a folder of SVG/JSON files as a single-menu Designer 1 disk layout.
+    /// Export a folder of SVG/JSON files as a Designer 1 disk: up to 24 designs, six per menu.
     ExportDisk(ExportDiskArgs),
 }
 
@@ -152,7 +152,7 @@ struct ExportDiskArgs {
     #[arg(long, default_value = "Designer 1 Disk")]
     disk_title: String,
 
-    /// Root menu label used in MENU_SEL.PHV.
+    /// Label for Menu 1. Menus 2-4 are named "Menu 2" to "Menu 4".
     #[arg(long, default_value = "Menu 1")]
     menu_label: String,
 }
@@ -352,7 +352,7 @@ fn validate_shv(args: ValidateShvArgs) -> Result<()> {
 }
 
 fn export_disk(args: ExportDiskArgs) -> Result<()> {
-    let report = export_single_menu_disk(
+    let report = disk::export_disk(
         &args.root,
         &DiskExportOptions {
             signature: args.signature.into(),

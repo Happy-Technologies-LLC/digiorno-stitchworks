@@ -12,13 +12,34 @@ This project focuses on practical interoperability with real Designer 1 hardware
 
 - Convert Ink/Stitch JSON into Designer 1 `SHV` files.
 - Validate generated `SHV` files by decoding the emitted stitch stream.
-- Export a single-menu Designer 1 disk layout with `MENU_SEL.PHV`, `MENU_0X.MHV`, and `DES01_XX.SHV`.
+- Export a Designer 1 disk layout with `MENU_SEL.PHV`, `MENU_0X.MHV`, and `DES0X_XX.SHV`: up to 24 designs, filling Menus 1–4 six at a time.
 - Build and inspect 1.44MB FAT12 floppy images for Designer 1 media.
 - Manage Gotek workspaces, slot images, device writes, and verification.
 - Replace a complete Gotek slot or update only Menu 1–4 while preserving the other menus.
 - Preview designs and machine-style graphics in an `egui` desktop app (Designer 1 Studio) with dark/light themes, zoom-aware stitch depth, stitch-length heatmap, preflight diagnostics, 29-color SHV palette remapping, color-stop scrubbing, operator sew-out sheet export, and live folder change detection.
 - Export multi-color vector previews and print-friendly SVG operator sew-out sheets from either JSON or `SHV` inputs.
 - Browse, preview in-canvas, save, or extract files directly from individual Gotek floppy slots.
+
+## Night Court Script
+
+Select **Night Court Script (Satin)** in the Studio lettering panel. Start with a 12–14 mm cap height, 100% spacing, Auto trim and underpath routing enabled. The renderer joins lowercase letters, routes each word together and keeps the dots on i and j separate. It supports A–Z, a–z, a space, comma and period. Digits and additional punctuation use the existing Heritage Serif satin glyphs where available.
+
+Use `font = "night_court_script"` in a lettering recipe, or specify the font on SVG text directly.
+
+```xml
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:d1="urn:designer1"
+     width="100mm" height="100mm" viewBox="0 0 100 100">
+  <text x="50" y="55" text-anchor="middle" font-size="18"
+        d1:font="night_court_script">Fireheart</text>
+</svg>
+```
+
+Designer 1 reads the font selection when it compiles the SVG. Other SVG viewers use their own text fonts. The [editable lettering masters](assets/fonts/night-court.svg) are embedded at build time. Each character group uses a local baseline of zero and 92 units per cap height. The two rails come first in each path, followed by the direction rungs.
+
+- Mark the outgoing column with `data-join="exit"`. Its final curves follow the spacing of the next lowercase letter.
+- Mark a separate, optional lead-in with `data-join="entry"`. It only appears after a marked exit. In “stars” the initial s starts with its body and the final s joins the r. Spaces, punctuation and line breaks interrupt the connection.
+
+For a generated join, end each exit rail and start each entry rail with at least two cubic Bézier segments. Place the last exit rung and first entry rung at the respective interior nodes. Designer 1 replaces the last exit segment and first entry segment with one smooth curve per rail, using the adjacent handles for direction and the rail positions for width. The joined column sews as part of the outgoing letter. Unmarked strokes such as the dot on i stay separate.
 
 ## Project Status
 
@@ -105,7 +126,7 @@ Validate a generated `SHV` file:
 cargo run --bin designer1 -- validate-shv DESIGN01.SHV
 ```
 
-Export a single-menu disk folder from JSON inputs in a directory:
+Export a disk folder from the SVG/JSON designs in a directory:
 
 ```bash
 cargo run --bin designer1 -- export-disk ./disk-project \
@@ -113,7 +134,7 @@ cargo run --bin designer1 -- export-disk ./disk-project \
   --menu-label "Menu 1"
 ```
 
-The disk export expects JSON files in the root folder and writes Designer 1 menu assets alongside generated design files:
+The disk export reads up to 24 SVG/JSON files from the root folder in filename order. The first six go to Menu 1, the next six to Menu 2, and so on. It writes Designer 1 menu assets alongside generated design files:
 
 ```text
 disk-project/
@@ -124,6 +145,8 @@ disk-project/
     ...
     MENU_01.MHV
   MENU_02/
+    DES02_01.SHV   (7th design)
+    ...
     MENU_02.MHV
   MENU_03/
     MENU_03.MHV
@@ -194,13 +217,14 @@ cargo run --bin designer1-gui [PATH]
 
 The GUI is intended as both a working frontend and an inspection surface. It supports opening Ink/Stitch `.json` files, Designer 1 `.shv` files, or 3×2 disk folders (via file picker, startup argument, or drag-and-drop), automatic disk-folder change notifications/auto-reload, dark and light studio themes, preflight diagnostics, 29-color manual SHV palette overrides per stop, operator sew-out sheet SVG export, and direct Gotek slot browsing with in-canvas `.SHV` design preview and extraction.
 
-Canvas shortcuts: `Space` (play/pause stitch order), `←`/`→` and `Shift+←`/`→` (step 1 or 10 stitches), `[`/`]` (previous/next color stop), `H` (cycle RGB / 4bpp / Stitch-Length Heatmap), `G` (1 cm grid), `J` (jumps), `F` (fit/reset view), `1–6` (select slot), and `F5` / `Ctrl+R` (rebuild folder). Gotek uploads can either replace the complete slot with the existing single-menu layout or replace one selected `MENU_0X` directory while preserving the other menus and root files.
+Canvas shortcuts: `Space` (play/pause stitch order), `←`/`→` and `Shift+←`/`→` (step 1 or 10 stitches), `[`/`]` (previous/next color stop), `H` (cycle RGB / 4bpp / Stitch-Length Heatmap), `G` (1 cm grid), `J` (jumps), `F` (fit/reset view), `1–6` (select slot in the current menu), and `F5` / `Ctrl+R` (rebuild folder). Gotek uploads can either replace the complete slot or replace one selected `MENU_0X` directory while preserving the other menus and root files.
 
 ### 3D embroidery preview
 
 Open a design and click **3D** in the canvas toolbar, or press `V` to switch between the path and embroidery views. Both views share the playback position and selected thread stop.
 
 - Drag horizontally to rotate and vertically to tilt up to 72° from overhead. The camera stays above the fabric.
+- **Jumps** (`J`) lays down the loose thread carried between parts of a color stop, before trimming. Stitches sewn later cover it, so you can see which jumps would be trapped.
 - Scroll to zoom toward the pointer. Right-drag or Shift-drag to pan. **Fit** (`F`) returns to a centered overhead view.
 - Click the **Cloth** swatch to choose a fabric color. The app remembers it across sessions.
 - Open **View** to adjust the camera angles, light direction and thread width.

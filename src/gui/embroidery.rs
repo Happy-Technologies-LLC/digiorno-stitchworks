@@ -17,6 +17,7 @@ const DEFAULT_WIDTH: f32 = 0.36;
 pub(super) struct Preview {
     pub enabled: bool,
     pub cloth: Rgb,
+    travel: bool,
     pub gpu: Option<RenderState>,
     renderer: Option<Renderer>,
     camera: Camera,
@@ -30,6 +31,7 @@ impl Default for Preview {
         Self {
             enabled: false,
             cloth: LINEN,
+            travel: false,
             gpu: None,
             renderer: None,
             camera: Camera::default(),
@@ -45,6 +47,11 @@ impl Preview {
         if let Some(renderer) = &mut self.renderer {
             renderer.invalidate();
         }
+    }
+
+    pub fn toggle_travel(&mut self) {
+        self.travel = !self.travel;
+        self.invalidate();
     }
 
     pub fn fit(&mut self) {
@@ -72,6 +79,13 @@ impl Preview {
         {
             self.cloth = Rgb::new(color[0], color[1], color[2]);
             self.cloth_changed = true;
+        }
+        if ui
+            .selectable_label(self.travel, "Jumps")
+            .on_hover_text("Show the loose thread left by jumps before trimming (J)")
+            .clicked()
+        {
+            self.toggle_travel();
         }
         ui.menu_button("View", |ui| {
             ui.set_min_width(240.0);
@@ -135,7 +149,12 @@ impl Preview {
         let renderer = self.renderer.get_or_insert_with(|| Renderer::new(gpu));
         let radius = self.width * 0.5;
         let bounds = renderer.prepare(gpu, radius, || {
-            Scene::build(design, params.stitch_steps, params.thread_indices)
+            Scene::build(
+                design,
+                params.stitch_steps,
+                params.thread_indices,
+                self.travel,
+            )
         });
         // Leave extra space at the bottom for the two-row playback controls.
         let mut area = rect.shrink2(vec2(38.0, 78.0));

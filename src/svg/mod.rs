@@ -162,14 +162,16 @@ pub enum EmbroideryFontId {
     #[default]
     VikingSansSatin,
     HeritageSerifSatin,
+    NightCourtScript,
     MicroRun,
     MicroBean,
 }
 
 impl EmbroideryFontId {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::VikingSansSatin,
         Self::HeritageSerifSatin,
+        Self::NightCourtScript,
         Self::MicroRun,
         Self::MicroBean,
     ];
@@ -178,6 +180,7 @@ impl EmbroideryFontId {
         match self {
             Self::VikingSansSatin => "Viking Sans (Satin)",
             Self::HeritageSerifSatin => "Heritage Serif (Satin)",
+            Self::NightCourtScript => "Night Court Script (Satin)",
             Self::MicroRun => "Micro Run (Single)",
             Self::MicroBean => "Micro Bean (Triple)",
         }
@@ -187,6 +190,7 @@ impl EmbroideryFontId {
         match self {
             Self::VikingSansSatin => "block_satin",
             Self::HeritageSerifSatin => "classic_serif",
+            Self::NightCourtScript => "night_court_script",
             Self::MicroRun => "micro_run",
             Self::MicroBean => "micro_bean",
         }
@@ -473,6 +477,8 @@ pub struct SvgElementSummary {
     /// `(start_drawn_stitch_idx, end_drawn_stitch_idx)` across `Design` drawn `Stitch` moves.
     pub stitch_range: Option<(usize, usize)>,
     pub is_standalone_lettering: bool,
+    #[serde(skip)]
+    pub(crate) inline_font: Option<EmbroideryFontId>,
     #[serde(skip)]
     pub(crate) thread_stop: Option<usize>,
     #[serde(skip)]
@@ -952,6 +958,7 @@ fn emit_plan(
                                 satin_ends: None,
                                 stitch_range: None,
                                 is_standalone_lettering: work_items[k].is_standalone_lettering,
+                                inline_font: work_items[k].element.inline_defaults.font,
                             },
                             drawn_start: cumulative_drawn,
                             drawn_end: cumulative_drawn,
@@ -1156,6 +1163,7 @@ fn emit_plan(
                             satin_ends: None,
                             stitch_range: (de > ds).then_some((ds, de)),
                             is_standalone_lettering: item_k.is_standalone_lettering,
+                            inline_font: item_k.element.inline_defaults.font,
                         },
                         drawn_start: ds,
                         drawn_end: de,
@@ -1225,6 +1233,7 @@ fn emit_plan(
                     satin_ends: None,
                     stitch_range: None,
                     is_standalone_lettering: item.is_standalone_lettering,
+                    inline_font: item.element.inline_defaults.font,
                 },
                 drawn_start: cumulative_drawn,
                 drawn_end: cumulative_drawn,
@@ -1387,6 +1396,7 @@ fn emit_plan(
                 stitch_range: (elem_drawn_end > elem_drawn_start)
                     .then_some((elem_drawn_start, elem_drawn_end)),
                 is_standalone_lettering: item.is_standalone_lettering,
+                inline_font: item.element.inline_defaults.font,
             },
             drawn_start: elem_drawn_start,
             drawn_end: elem_drawn_end,

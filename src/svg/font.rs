@@ -1,3 +1,5 @@
+mod script;
+
 use crate::svg::{
     EmbroideryFontId, EmittedMove, LetterTrimMode, Pt, RailReverseMode, TextAnchor, UnderlayMode,
     running, satin,
@@ -27,14 +29,9 @@ pub(crate) struct TextStitchParams<'a> {
 
 #[derive(Debug, Clone)]
 enum GlyphStroke {
-    Satin {
-        rail_a: Vec<Pt>,
-        rail_b: Vec<Pt>,
-    },
-    Run {
-        pts: Vec<Pt>,
-        closed: bool,
-    },
+    // Two rails followed by optional direction rungs.
+    Satin(Vec<Vec<Pt>>),
+    Run { pts: Vec<Pt>, closed: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -52,10 +49,24 @@ pub(crate) fn generate_text_stitches(params: &TextStitchParams<'_>) -> Vec<Emitt
     // Glyph definitions live in a 0..10.0 cap-height box (+Y up).
     let unit_to_mm = params.cap_height_mm / 10.0;
     let spacing_mult = (params.letter_spacing_pct / 100.0).clamp(0.5, 2.2);
-    let line_step_mm = params.cap_height_mm * 1.35;
+    let script = params.font == EmbroideryFontId::NightCourtScript;
+    // Script advances already include the exit stroke to the next letter.
+    let gap = if script {
+        1.2 * (spacing_mult - 1.0)
+    } else {
+        1.2 * spacing_mult
+    };
+    let gap_mm = gap * unit_to_mm;
+    let line_step_mm = params.cap_height_mm * if script { 1.55 } else { 1.35 };
+    let reverse_rails = if script {
+        RailReverseMode::None
+    } else {
+        RailReverseMode::Auto
+    };
 
     // Anchor origin in mm space; scale uniformly around local_origin if cap_height_mm differs.
-    let origin_k = params.transform_to_mm * KPoint::new(params.local_origin.x, params.local_origin.y);
+    let origin_k =
+        params.transform_to_mm * KPoint::new(params.local_origin.x, params.local_origin.y);
     let origin_mm = Pt::new(origin_k.x, origin_k.y);
 
     // Extract rotation/orientation from transform_to_mm without distorting requested cap_height_mm.
@@ -91,26 +102,22 @@ pub(crate) fn generate_text_stitches(params: &TextStitchParams<'_>) -> Vec<Emitt
     let mut cur_pos: Option<Pt> = None;
 
     for (line_idx, line) in lines.iter().enumerate() {
-        let glyphs: Vec<GlyphDef> = line
-            .chars()
-            .map(|ch| build_glyph(ch, params.font))
-            .collect();
+        let mut chars = line.chars().peekable();
+        let mut glyphs = Vec::new();
+        while let Some(ch) = chars.next() {
+            glyphs.push(match params.font {
+                EmbroideryFontId::NightCourtScript => script::glyph(ch, chars.peek().copied(), gap),
+                EmbroideryFontId::VikingSansSatin => build_satin_glyph(ch, false),
+                EmbroideryFontId::HeritageSerifSatin => build_satin_glyph(ch, true),
+                EmbroideryFontId::MicroRun | EmbroideryFontId::MicroBean => build_micro_glyph(ch),
+            });
+        }
         if glyphs.is_empty() {
             continue;
         }
 
-        let total_w_mm: f64 = glyphs
-            .iter()
-            .enumerate()
-            .map(|(i, g)| {
-                let gap = if i + 1 < glyphs.len() {
-                    1.2 * unit_to_mm * spacing_mult
-                } else {
-                    0.0
-                };
-                g.advance * unit_to_mm + gap
-            })
-            .sum();
+        let total_w_mm = glyphs.iter().map(|g| g.advance * unit_to_mm).sum::<f64>()
+            + gap_mm * (glyphs.len() - 1) as f64;
 
         let start_x_mm = match params.anchor {
             TextAnchor::Start => 0.0,
@@ -147,68 +154,81 @@ pub(crate) fn generate_text_stitches(params: &TextStitchParams<'_>) -> Vec<Emitt
             map_local_mm(bx, by)
         };
 
+        // Map rails and rungs together for all three routing modes.
         let mut cursor_x_mm = start_x_mm;
-        let gap_mm = 1.2 * unit_to_mm * spacing_mult;
-        if !is_micro && params.underpath_routing && matches!(params.letter_trim, LetterTrimMode::Continuous) {
-            // Continuous mode underpathing: batch contiguous non-space satin glyphs per word.
-            let mut g_idx = 0usize;
-            while g_idx < glyphs.len() {
-                let g = &glyphs[g_idx];
-                if g.strokes.is_empty() {
-                    cursor_x_mm += g.advance * unit_to_mm + gap_mm;
-                    g_idx += 1;
+        for glyph in &mut glyphs {
+            for stroke in &mut glyph.strokes {
+                if let GlyphStroke::Satin(paths) = stroke {
+                    for p in paths.iter_mut().flatten() {
+                        *p = bend_pt(
+                            cursor_x_mm + p.x * unit_to_mm,
+                            baseline_y_up + p.y * unit_to_mm,
+                        );
+                    }
+                }
+            }
+            cursor_x_mm += glyph.advance * unit_to_mm + gap_mm;
+        }
+        let prepare = |stroke| {
+            let GlyphStroke::Satin(subpaths) = stroke else {
+                return None;
+            };
+            satin::prepare_satin_column(&satin::SatinColumnInput {
+                owner_idx: 0,
+                subpaths,
+                zigzag_spacing_mm: params.row_spacing_mm,
+                pull_comp_mm: params.pull_comp_mm,
+                max_stitch_length_mm: params.max_stitch_length_mm,
+                underlay: params.underlay,
+                reverse_rails,
+                min_stitch_mm: params.min_stitch_mm,
+            })
+        };
+        cursor_x_mm = start_x_mm;
+        let continuous = params.letter_trim == LetterTrimMode::Continuous;
+        if !is_micro
+            && params.underpath_routing
+            && (continuous || (script && params.letter_trim == LetterTrimMode::Auto))
+        {
+            // Route connected letters as a word. Spaces separate routing graphs.
+            let mut iter = glyphs.into_iter().peekable();
+            while let Some(glyph) = iter.next() {
+                let word_start_x = cursor_x_mm;
+                cursor_x_mm += glyph.advance * unit_to_mm + gap_mm;
+                if glyph.strokes.is_empty() {
                     continue;
                 }
-                let word_start_x = cursor_x_mm;
-                let mut batch_cols: Vec<satin::PreparedSatin> = Vec::new();
-                while g_idx < glyphs.len() && !glyphs[g_idx].strokes.is_empty() {
-                    let glyph = &glyphs[g_idx];
-                    for stroke in &glyph.strokes {
-                        if let GlyphStroke::Satin { rail_a, rail_b } = stroke {
-                            let ra: Vec<Pt> = rail_a
-                                .iter()
-                                .map(|p| {
-                                    bend_pt(
-                                        cursor_x_mm + p.x * unit_to_mm,
-                                        baseline_y_up + p.y * unit_to_mm,
-                                    )
-                                })
-                                .collect();
-                            let rb: Vec<Pt> = rail_b
-                                .iter()
-                                .map(|p| {
-                                    bend_pt(
-                                        cursor_x_mm + p.x * unit_to_mm,
-                                        baseline_y_up + p.y * unit_to_mm,
-                                    )
-                                })
-                                .collect();
-                            if let Some(prep) = satin::prepare_satin_column(&satin::SatinColumnInput {
-                                owner_idx: 0,
-                                subpaths: vec![ra, rb],
-                                zigzag_spacing_mm: params.row_spacing_mm,
-                                pull_comp_mm: params.pull_comp_mm,
-                                max_stitch_length_mm: params.max_stitch_length_mm,
-                                underlay: params.underlay,
-                                reverse_rails: RailReverseMode::Auto,
-                                min_stitch_mm: params.min_stitch_mm,
-                            }) {
-                                batch_cols.push(prep);
-                            }
-                        }
-                    }
-                    cursor_x_mm += glyph.advance * unit_to_mm + gap_mm;
-                    g_idx += 1;
+                let mut batch_cols: Vec<_> =
+                    glyph.strokes.into_iter().filter_map(prepare).collect();
+                while let Some(next) = iter.next_if(|g| !g.strokes.is_empty()) {
+                    cursor_x_mm += next.advance * unit_to_mm + gap_mm;
+                    batch_cols.extend(next.strokes.into_iter().filter_map(prepare));
                 }
-                let word_start_hint = cur_pos.or_else(|| Some(bend_pt(word_start_x, baseline_y_up)));
+                let word_start_hint =
+                    cur_pos.or_else(|| Some(bend_pt(word_start_x, baseline_y_up)));
                 let word_end_hint = Some(bend_pt(cursor_x_mm, baseline_y_up + 2.5 * unit_to_mm));
                 let routed = satin::auto_route_satin_columns(
                     &batch_cols,
                     word_start_hint,
                     word_end_hint,
-                    f64::INFINITY,
+                    if continuous {
+                        f64::INFINITY
+                    } else {
+                        params.trim_distance_mm
+                    },
                     false,
                 );
+                if script
+                    && let Some(prev) = cur_pos
+                    && let Some(EmittedMove::Stitch(p)) = routed.first().map(|m| m.mv)
+                {
+                    let dist = prev.dist(p);
+                    if !continuous && dist > params.trim_distance_mm {
+                        moves.push(EmittedMove::Trim(p));
+                    } else if dist > 1.3 {
+                        moves.push(EmittedMove::Jump(p));
+                    }
+                }
                 if let Some(end_pt) = routed.iter().rev().find_map(|m| match m.mv {
                     EmittedMove::Stitch(p) => Some(p),
                     _ => None,
@@ -220,8 +240,7 @@ pub(crate) fn generate_text_stitches(params: &TextStitchParams<'_>) -> Vec<Emitt
             continue;
         }
 
-        for (glyph_i, glyph) in glyphs.into_iter().enumerate() {
-            let gap_mm = 1.2 * unit_to_mm * spacing_mult;
+        for glyph in glyphs {
             if glyph.strokes.is_empty() {
                 cursor_x_mm += glyph.advance * unit_to_mm + gap_mm;
                 continue;
@@ -233,44 +252,10 @@ pub(crate) fn generate_text_stitches(params: &TextStitchParams<'_>) -> Vec<Emitt
                 && glyph
                     .strokes
                     .iter()
-                    .all(|s| matches!(s, GlyphStroke::Satin { .. }));
+                    .all(|s| matches!(s, GlyphStroke::Satin(_)));
 
             if all_satin {
-                let mut cols: Vec<satin::PreparedSatin> = Vec::new();
-                for stroke in glyph.strokes {
-                    if let GlyphStroke::Satin { rail_a, rail_b } = stroke {
-                        let ra: Vec<Pt> = rail_a
-                            .into_iter()
-                            .map(|p| {
-                                bend_pt(
-                                    cursor_x_mm + p.x * unit_to_mm,
-                                    baseline_y_up + p.y * unit_to_mm,
-                                )
-                            })
-                            .collect();
-                        let rb: Vec<Pt> = rail_b
-                            .into_iter()
-                            .map(|p| {
-                                bend_pt(
-                                    cursor_x_mm + p.x * unit_to_mm,
-                                    baseline_y_up + p.y * unit_to_mm,
-                                )
-                            })
-                            .collect();
-                        if let Some(prep) = satin::prepare_satin_column(&satin::SatinColumnInput {
-                            owner_idx: 0,
-                            subpaths: vec![ra, rb],
-                            zigzag_spacing_mm: params.row_spacing_mm,
-                            pull_comp_mm: params.pull_comp_mm,
-                            max_stitch_length_mm: params.max_stitch_length_mm,
-                            underlay: params.underlay,
-                            reverse_rails: RailReverseMode::Auto,
-                            min_stitch_mm: params.min_stitch_mm,
-                        }) {
-                            cols.push(prep);
-                        }
-                    }
-                }
+                let cols: Vec<_> = glyph.strokes.into_iter().filter_map(prepare).collect();
                 let glyph_start_hint =
                     cur_pos.or_else(|| Some(bend_pt(cursor_x_mm, baseline_y_up)));
                 let glyph_right_exit_hint = Some(bend_pt(
@@ -296,36 +281,16 @@ pub(crate) fn generate_text_stitches(params: &TextStitchParams<'_>) -> Vec<Emitt
                         })
                         .or(cur_pos);
                     let stroke_moves = match stroke {
-                        GlyphStroke::Satin { rail_a, rail_b } => {
-                            let ra: Vec<Pt> = rail_a
-                                .into_iter()
-                                .map(|p| {
-                                    bend_pt(
-                                        cursor_x_mm + p.x * unit_to_mm,
-                                        baseline_y_up + p.y * unit_to_mm,
-                                    )
-                                })
-                                .collect();
-                            let rb: Vec<Pt> = rail_b
-                                .into_iter()
-                                .map(|p| {
-                                    bend_pt(
-                                        cursor_x_mm + p.x * unit_to_mm,
-                                        baseline_y_up + p.y * unit_to_mm,
-                                    )
-                                })
-                                .collect();
-                            satin::generate_satin_column(
-                                &[ra, rb],
-                                params.row_spacing_mm,
-                                params.pull_comp_mm,
-                                params.max_stitch_length_mm,
-                                params.underlay,
-                                RailReverseMode::Auto,
-                                params.min_stitch_mm,
-                            )
-                            .unwrap_or_default()
-                        }
+                        GlyphStroke::Satin(paths) => satin::generate_satin_column(
+                            &paths,
+                            params.row_spacing_mm,
+                            params.pull_comp_mm,
+                            params.max_stitch_length_mm,
+                            params.underlay,
+                            reverse_rails,
+                            params.min_stitch_mm,
+                        )
+                        .unwrap_or_default(),
                         GlyphStroke::Run { pts, closed } => {
                             let mapped: Vec<Pt> = pts
                                 .into_iter()
@@ -391,6 +356,8 @@ pub(crate) fn generate_text_stitches(params: &TextStitchParams<'_>) -> Vec<Emitt
                     };
                     if want_trim {
                         moves.push(EmittedMove::Trim(first_pt));
+                    } else if script && gap > 1.3 {
+                        moves.push(EmittedMove::Jump(first_pt));
                     }
                 }
                 if let Some(end_pt) = glyph_moves.iter().rev().find_map(|m| match m {
@@ -402,20 +369,11 @@ pub(crate) fn generate_text_stitches(params: &TextStitchParams<'_>) -> Vec<Emitt
                 moves.extend(glyph_moves);
             }
 
-            let _ = glyph_i;
             cursor_x_mm += glyph.advance * unit_to_mm + gap_mm;
         }
     }
 
     moves
-}
-
-fn build_glyph(ch: char, font: EmbroideryFontId) -> GlyphDef {
-    if matches!(font, EmbroideryFontId::MicroRun | EmbroideryFontId::MicroBean) {
-        return build_micro_glyph(ch);
-    }
-    let serif = matches!(font, EmbroideryFontId::HeritageSerifSatin);
-    build_satin_glyph(ch, serif)
 }
 
 // ---------------------------------------------------------------------------
@@ -427,10 +385,7 @@ fn bar(x0: f64, y0: f64, x1: f64, y1: f64, w: f64) -> GlyphStroke {
     let p1 = Pt::new(x1, y1);
     let dir = p1.sub(p0).normalized_or(Pt::new(1.0, 0.0));
     let n = Pt::new(-dir.y, dir.x).scale(w * 0.5);
-    GlyphStroke::Satin {
-        rail_a: vec![p0.add(n), p1.add(n)],
-        rail_b: vec![p0.sub(n), p1.sub(n)],
-    }
+    GlyphStroke::Satin(vec![vec![p0.add(n), p1.add(n)], vec![p0.sub(n), p1.sub(n)]])
 }
 
 fn h_serif(cx: f64, y: f64, half_len: f64, thick: f64) -> GlyphStroke {
@@ -472,23 +427,19 @@ fn arc_satin(
             *rail_b.last_mut().unwrap() = fb;
         }
     }
-    GlyphStroke::Satin { rail_a, rail_b }
+    GlyphStroke::Satin(vec![rail_a, rail_b])
 }
 
 fn join_satin_paths(parts: Vec<GlyphStroke>) -> GlyphStroke {
     let mut rail_a = Vec::new();
     let mut rail_b = Vec::new();
     for part in parts {
-        if let GlyphStroke::Satin {
-            rail_a: a,
-            rail_b: b,
-        } = part
-        {
-            rail_a.extend(a);
-            rail_b.extend(b);
+        if let GlyphStroke::Satin(paths) = part {
+            rail_a.extend_from_slice(&paths[0]);
+            rail_b.extend_from_slice(&paths[1]);
         }
     }
-    GlyphStroke::Satin { rail_a, rail_b }
+    GlyphStroke::Satin(vec![rail_a, rail_b])
 }
 
 fn build_satin_glyph(ch: char, serif: bool) -> GlyphDef {
@@ -1616,7 +1567,7 @@ mod tests {
     use crate::svg::{ElementOverride, SvgStitchRecipe, compile_svg_str};
 
     #[test]
-    fn renders_all_four_fonts_multiline_and_arched_to_valid_shv() {
+    fn renders_all_fonts_multiline_and_arched_to_valid_shv() {
         let svg = r##"
         <svg xmlns="http://www.w3.org/2000/svg" width="120mm" height="80mm" viewBox="0 0 120 80">
           <text id="title" x="60" y="35" font-size="16" text-anchor="middle" fill="#0e5fbb">Viking
@@ -1721,6 +1672,84 @@ mod tests {
                 stats.jumps, 1,
                 "letter {ch} had unexpected mid-letter jump(s) (expected only initial jump)"
             );
+        }
+    }
+
+    #[test]
+    fn inline_script_matches_recipe_and_survives_standalone_roundtrip() {
+        use crate::svg::StandaloneLettering;
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:d1="urn:designer1"
+            width="100mm" height="100mm" viewBox="0 0 100 100">
+            <text id="title" x="50" y="30" text-anchor="middle" font-size="18"
+                d1:font="night_court_script">Fireheart</text></svg>"#;
+        let script = EmbroideryFontId::NightCourtScript;
+        let opts = LoadOptions::default();
+        let mut recipe = SvgStitchRecipe::default();
+        let inline = compile_svg_str(svg, "inline", &opts, &recipe).unwrap();
+        assert_eq!(inline.elements[0].inline_font, Some(script));
+        let plain = svg.replace(r#"d1:font="night_court_script""#, "");
+        recipe.elements.entry("title".into()).or_default().font = Some(script);
+        let explicit = compile_svg_str(&plain, "recipe", &opts, &recipe).unwrap();
+        let coords = |p: &crate::model::StitchPoint| (p.x, p.y, p.command.clone());
+        assert!(
+            inline
+                .design
+                .points
+                .iter()
+                .map(coords)
+                .eq(explicit.design.points.iter().map(coords))
+        );
+
+        recipe.extra_lettering.push(StandaloneLettering {
+            text: "To the stars\nwho listen".into(),
+            font: script,
+            y_mm: -12.0,
+            ..Default::default()
+        });
+        let saved = toml::to_string(&recipe).unwrap();
+        assert!(saved.contains("night_court_script"));
+        let restored: SvgStitchRecipe = toml::from_str(&saved).unwrap();
+        assert_eq!(restored, recipe);
+        let report = compile_svg_str(&plain, "restored", &opts, &restored).unwrap();
+        assert!(report.elements[1].is_standalone_lettering);
+        assert!(report.elements[1].stitch_count > 500);
+        assert_eq!(report.design.preflight().long_stitch_count_7mm, 0);
+        let shv = build_shv(&report.design, &ShvOptions::default()).unwrap();
+        validate_generated_shv(&shv).unwrap();
+    }
+
+    #[test]
+    fn script_routes_connected_words_and_breaks_between_lines() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">
+            <text id="word" x="50" y="25" font-size="18" text-anchor="middle">stars</text></svg>"#;
+        let mut recipe = SvgStitchRecipe::default();
+        let ov = recipe.elements.entry("word".into()).or_default();
+        ov.font = Some(EmbroideryFontId::NightCourtScript);
+        let opts = LoadOptions::default();
+        let mut last_width = 0;
+        for spacing in [50., 100., 220.] {
+            recipe.elements.get_mut("word").unwrap().letter_spacing_pct = Some(spacing);
+            let report = compile_svg_str(svg, "joined", &opts, &recipe).unwrap();
+            let stats = report.design.stats();
+            assert_eq!((stats.trims, stats.jumps), (0, 1), "spacing {spacing}");
+            assert!(stats.width > last_width);
+            last_width = stats.width;
+        }
+        for mode in [
+            LetterTrimMode::Auto,
+            LetterTrimMode::Continuous,
+            LetterTrimMode::BetweenLetters,
+        ] {
+            let ov = recipe.elements.get_mut("word").unwrap();
+            ov.letter_trim = Some(mode);
+            ov.text_override = Some("Through love,\nall is possible".into());
+            let report = compile_svg_str(svg, "lines", &opts, &recipe).unwrap();
+            assert_eq!(
+                report.design.preflight().long_stitch_count_7mm,
+                0,
+                "{mode:?}"
+            );
+            assert_eq!(report.design.preflight().dense_knot_clusters, 0, "{mode:?}");
         }
     }
 }

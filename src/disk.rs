@@ -11,14 +11,18 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// Designs per menu in the 3x2 large-icon layout.
 pub const MAX_MENU_DESIGNS: usize = 6;
-const MENU_DIR: &str = "MENU_01";
-const MENU_FILE: &str = "MENU_01.MHV";
+/// Menus on a Designer 1 disk.
+pub const MENU_COUNT: usize = 4;
+/// Designs per disk when every menu is full.
+pub const MAX_DISK_DESIGNS: usize = MAX_MENU_DESIGNS * MENU_COUNT;
 const ROOT_MENU_FILE: &str = "MENU_SEL.PHV";
-const EXTRA_MENU_DIRS: [&str; 3] = ["MENU_02", "MENU_03", "MENU_04"];
 const PHV_BITMAP_WIDTH: usize = 173;
 const PHV_BITMAP_HEIGHT: usize = 181;
 const PHV_BITMAP_OFFSET: usize = 0x04fb;
+/// Root-menu buttons: a leading byte, then `y, x, height, width, enabled` per menu.
+/// This is the known-good block for a disk where only Menu 1 has designs.
 const PHV_HITBOX_BLOCK: [u8; 21] = [
     0x01, 0x1a, 0x78, 0x1d, 0x17, 0x01, 0x1a, 0x52, 0x1d, 0x17, 0x00, 0x1a, 0x2c, 0x1d, 0x17, 0x00,
     0x1a, 0x06, 0x1d, 0x17, 0x00,
@@ -81,11 +85,24 @@ impl DiskExportOptions {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DiskDesignInput {
+    /// Disk-wide position, `1..=24`. Menu 1 holds 1-6, Menu 2 holds 7-12, and so on.
     pub slot: u8,
     pub source: PathBuf,
     pub label: String,
     #[serde(skip)]
     pub design: Design,
+}
+
+impl DiskDesignInput {
+    /// Menu (`1..=4`) that this design's disk-wide slot falls in.
+    pub fn menu_index(&self) -> u8 {
+        self.slot.saturating_sub(1) / MAX_MENU_DESIGNS as u8 + 1
+    }
+
+    /// Position (`1..=6`) within that menu.
+    pub fn menu_slot(&self) -> u8 {
+        self.slot.saturating_sub(1) % MAX_MENU_DESIGNS as u8 + 1
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,9 +138,9 @@ pub fn load_disk_designs(
     if paths.is_empty() {
         bail!("no SVG or JSON files found in {}", root_dir.display());
     }
-    if paths.len() > MAX_MENU_DESIGNS {
+    if paths.len() > MAX_DISK_DESIGNS {
         bail!(
-            "single-menu disk export supports at most {MAX_MENU_DESIGNS} design files; found {}",
+            "a disk holds at most {MAX_DISK_DESIGNS} design files ({MENU_COUNT} menus of {MAX_MENU_DESIGNS}); found {}",
             paths.len()
         );
     }
@@ -141,17 +158,17 @@ pub fn load_disk_designs(
     Ok(designs)
 }
 
-pub fn export_single_menu_disk(
+pub fn export_disk(
     root_dir: impl AsRef<Path>,
     options: &DiskExportOptions,
 ) -> Result<DiskExportReport> {
     let root_dir = root_dir.as_ref();
     let designs = load_disk_designs(root_dir, options)?;
-    export_single_menu_disk_from_designs(root_dir, &designs, options)
+    export_disk_from_designs(root_dir, &designs, options)
 }
 
-/// Export a single-menu Designer 1 disk layout from an explicit ordered slice of designs.
-pub fn export_single_menu_disk_from_designs(
+/// Export a Designer 1 disk layout from an explicit slice of designs, six per menu.
+pub fn export_disk_from_designs(
     root_dir: impl AsRef<Path>,
     designs: &[DiskDesignInput],
     options: &DiskExportOptions,
@@ -160,71 +177,69 @@ pub fn export_single_menu_disk_from_designs(
     if designs.is_empty() {
         bail!("no designs were provided for disk export");
     }
-    if designs.len() > MAX_MENU_DESIGNS {
+    if designs.len() > MAX_DISK_DESIGNS {
         bail!(
-            "single-menu disk export supports at most {MAX_MENU_DESIGNS} designs; found {}",
+            "disk export supports at most {MAX_DISK_DESIGNS} designs; found {}",
             designs.len()
         );
     }
+    let mut used_slots = [false; MAX_DISK_DESIGNS];
     for input in designs {
-        if input.slot == 0 || input.slot as usize > MAX_MENU_DESIGNS {
+        if input.slot == 0 || input.slot as usize > MAX_DISK_DESIGNS {
             bail!(
-                "design slot must be 1..={MAX_MENU_DESIGNS}, got {}",
+                "design slot must be 1..={MAX_DISK_DESIGNS}, got {}",
                 input.slot
             );
         }
+        if std::mem::replace(&mut used_slots[input.slot as usize - 1], true) {
+            bail!("design slot {} is used more than once", input.slot);
+        }
     }
-    let menu_dir = root_dir.join(MENU_DIR);
-    fs::create_dir_all(&menu_dir)
-        .with_context(|| format!("creating menu directory {}", menu_dir.display()))?;
 
-    remove_generated_shvs(&menu_dir)?;
-    remove_generated_menu_files(&menu_dir)?;
+    // Build everything before touching the folder so a bad design leaves it unchanged.
+    let mut menus = Vec::with_capacity(MENU_COUNT);
+    for menu_index in 1..=MENU_COUNT as u8 {
+        let menu_designs: Vec<DiskDesignInput> = designs
+            .iter()
+            .filter(|input| input.menu_index() == menu_index)
+            .cloned()
+            .collect();
+        let label = menu_label_for_index(options, menu_index as usize - 1);
+        let assets = build_menu_assets(menu_index, &menu_designs, options, &label)?;
+        menus.push((menu_index, menu_designs, assets));
+    }
+    let populated: [bool; MENU_COUNT] = std::array::from_fn(|idx| !menus[idx].1.is_empty());
 
     let mut written_files = Vec::new();
     let mut written_designs = Vec::new();
-    for input in designs {
-        let output = menu_dir.join(format!("DES01_{:02}.SHV", input.slot));
-        let shv = build_shv(
-            &input.design,
-            &ShvOptions {
-                name: Some(input.label.clone()),
-                signature: options.signature,
-            },
-        )?;
-        let report = validate_generated_shv(&shv)?;
-        fs::write(&output, shv).with_context(|| format!("writing {}", output.display()))?;
-        written_files.push(output.clone());
-        written_designs.push(DiskWrittenDesign {
-            slot: input.slot,
-            source: input.source.clone(),
-            output,
-            label: input.label.clone(),
-            records: report.total_records,
-            colors: report.color_count,
-        });
-    }
+    for (menu_index, menu_designs, assets) in menus {
+        let menu_dir = root_dir.join(format!("MENU_{menu_index:02}"));
+        fs::create_dir_all(&menu_dir)
+            .with_context(|| format!("creating menu directory {}", menu_dir.display()))?;
+        remove_generated_files(&menu_dir, menu_index)?;
 
-    let mhv_path = menu_dir.join(MENU_FILE);
-    fs::write(&mhv_path, build_mhv(options, designs)?)
-        .with_context(|| format!("writing {}", mhv_path.display()))?;
-    written_files.push(mhv_path);
-
-    for (menu_idx, menu_dir_name) in EXTRA_MENU_DIRS.iter().enumerate() {
-        let extra_menu_dir = root_dir.join(menu_dir_name);
-        fs::create_dir_all(&extra_menu_dir)
-            .with_context(|| format!("creating menu directory {}", extra_menu_dir.display()))?;
-        let extra_menu_file = extra_menu_dir.join(format!("{menu_dir_name}.MHV"));
-        fs::write(
-            &extra_menu_file,
-            build_mhv_for_label(options, &[], &menu_label_for_index(options, menu_idx + 1))?,
-        )
-        .with_context(|| format!("writing {}", extra_menu_file.display()))?;
-        written_files.push(extra_menu_file);
+        // Assets are the menu's designs in order, followed by its MHV file.
+        for (idx, asset) in assets.into_iter().enumerate() {
+            let output = root_dir.join(&asset.relative_path);
+            if let Some(input) = menu_designs.get(idx) {
+                let report = validate_generated_shv(&asset.bytes)?;
+                written_designs.push(DiskWrittenDesign {
+                    slot: input.slot,
+                    source: input.source.clone(),
+                    output: output.clone(),
+                    label: input.label.clone(),
+                    records: report.total_records,
+                    colors: report.color_count,
+                });
+            }
+            fs::write(&output, asset.bytes)
+                .with_context(|| format!("writing {}", output.display()))?;
+            written_files.push(output);
+        }
     }
 
     let phv_path = root_dir.join(ROOT_MENU_FILE);
-    fs::write(&phv_path, build_phv(options)?)
+    fs::write(&phv_path, build_phv(options, populated)?)
         .with_context(|| format!("writing {}", phv_path.display()))?;
     written_files.push(phv_path);
 
@@ -236,6 +251,8 @@ pub fn export_single_menu_disk_from_designs(
     })
 }
 
+/// Build the files for one menu. Each design keeps its position within its own menu, so a
+/// disk's designs 7-12 fill positions 1-6 here.
 pub fn build_menu_assets(
     menu_index: u8,
     designs: &[DiskDesignInput],
@@ -255,9 +272,9 @@ pub fn build_menu_assets(
     let menu_dir = format!("MENU_{menu_index:02}");
     let mut assets = Vec::with_capacity(designs.len() + 1);
     for input in designs {
-        if input.slot == 0 || input.slot as usize > MAX_MENU_DESIGNS {
+        if input.slot == 0 || input.slot as usize > MAX_DISK_DESIGNS {
             bail!(
-                "design slot must be 1..={MAX_MENU_DESIGNS}, got {}",
+                "design slot must be 1..={MAX_DISK_DESIGNS}, got {}",
                 input.slot
             );
         }
@@ -271,7 +288,7 @@ pub fn build_menu_assets(
         validate_generated_shv(&bytes)?;
         assets.push(BuiltMenuAsset {
             relative_path: PathBuf::from(&menu_dir)
-                .join(format!("DES{menu_index:02}_{:02}.SHV", input.slot)),
+                .join(format!("DES{menu_index:02}_{:02}.SHV", input.menu_slot())),
             bytes,
         });
     }
@@ -356,20 +373,13 @@ fn compare_paths_case_insensitive(a: &PathBuf, b: &PathBuf) -> Ordering {
         .then_with(|| a.file_name().cmp(&b.file_name()))
 }
 
-fn remove_generated_shvs(menu_dir: &Path) -> Result<()> {
-    for slot in 1..=MAX_MENU_DESIGNS {
-        let path = menu_dir.join(format!("DES01_{slot:02}.SHV"));
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err).with_context(|| format!("removing {}", path.display())),
-        }
-    }
-    Ok(())
-}
-
-fn remove_generated_menu_files(menu_dir: &Path) -> Result<()> {
-    for name in [MENU_FILE, "Menu_01.mhv", "menu_01.mhv"] {
+fn remove_generated_files(menu_dir: &Path, menu_index: u8) -> Result<()> {
+    let designs = (1..=MAX_MENU_DESIGNS).map(|slot| format!("DES{menu_index:02}_{slot:02}.SHV"));
+    let menus = ["MENU", "Menu", "menu"]
+        .into_iter()
+        .zip(["MHV", "mhv", "mhv"])
+        .map(|(stem, ext)| format!("{stem}_{menu_index:02}.{ext}"));
+    for name in designs.chain(menus) {
         let path = menu_dir.join(name);
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -395,10 +405,6 @@ fn menu_label_for_index(options: &DiskExportOptions, menu_index: usize) -> Strin
     } else {
         format!("Menu {}", menu_index + 1)
     }
-}
-
-fn build_mhv(options: &DiskExportOptions, designs: &[DiskDesignInput]) -> Result<Vec<u8>> {
-    build_mhv_for_label(options, designs, &options.menu_label)
 }
 
 fn build_mhv_for_label(
@@ -427,7 +433,7 @@ fn build_mhv_for_label(
     Ok(out)
 }
 
-fn build_phv(options: &DiskExportOptions) -> Result<Vec<u8>> {
+fn build_phv(options: &DiskExportOptions, populated: [bool; MENU_COUNT]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(signature_bytes(options.signature));
     out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
@@ -446,8 +452,14 @@ fn build_phv(options: &DiskExportOptions) -> Result<Vec<u8>> {
             out.extend_from_slice(&label);
         }
     }
-    // Known-good disks use a fixed 21-byte root-menu hitbox layout block here.
-    out.extend_from_slice(&PHV_HITBOX_BLOCK);
+    let mut hitboxes = PHV_HITBOX_BLOCK;
+    for (idx, populated) in populated.into_iter().enumerate() {
+        // Only ever add flags: a Menu 1 disk must keep the known-good bytes.
+        if populated {
+            hitboxes[(idx + 1) * 5] = 0x01;
+        }
+    }
+    out.extend_from_slice(&hitboxes);
     debug_assert_eq!(out.len(), PHV_BITMAP_OFFSET - 2);
     out.push(PHV_BITMAP_HEIGHT as u8);
     out.push(PHV_BITMAP_WIDTH as u8);
@@ -539,7 +551,7 @@ pub fn render_mhv_preview_pixels(
             MHV_GRID_CELL_W,
             MHV_GRID_CELL_H,
         );
-        let label = format!("{} {}", design.slot, design.label);
+        let label = format!("{} {}", design.menu_slot(), design.label);
         draw_text(
             &mut pixels,
             MHV_LOGICAL_WIDTH,
@@ -971,9 +983,10 @@ mod tests {
     #[test]
     fn generated_menu_lengths_match_documented_offsets() {
         let options = DiskExportOptions::default();
-        let mhv = build_mhv(
+        let mhv = build_mhv_for_label(
             &options,
             &[sample_disk_design(1, "One"), sample_disk_design(2, "Two")],
+            &options.menu_label,
         )
         .unwrap();
         assert_eq!(
@@ -985,7 +998,7 @@ mod tests {
         assert_eq!(&mhv[0x0116..0x0119], &[0x77, 0xfb, 0x06]);
         assert_eq!(&mhv[0x0119..0x011d], &[0x01, 0x02, 0x00, 0x00]);
 
-        let phv = build_phv(&options).unwrap();
+        let phv = build_phv(&options, [true, false, false, false]).unwrap();
         assert_eq!(
             phv.len(),
             PHV_BITMAP_OFFSET + PHV_BITMAP_HEIGHT * PHV_BITMAP_WIDTH.div_ceil(2)
@@ -1040,7 +1053,7 @@ mod tests {
     fn export_rejects_empty_folder() {
         let dir = temp_test_dir("empty");
         fs::create_dir_all(&dir).unwrap();
-        let err = export_single_menu_disk(&dir, &DiskExportOptions::default()).unwrap_err();
+        let err = export_disk(&dir, &DiskExportOptions::default()).unwrap_err();
         assert!(err.to_string().contains("no SVG or JSON files"));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1062,7 +1075,8 @@ mod tests {
         assert_eq!(designs[0].source.file_name().unwrap(), "badge.svg");
         assert_eq!(designs[1].source.file_name().unwrap(), "only_json.json");
 
-        let report = export_single_menu_disk_from_designs(&dir, &designs, &DiskExportOptions::default()).unwrap();
+        let report =
+            export_disk_from_designs(&dir, &designs, &DiskExportOptions::default()).unwrap();
         assert_eq!(report.designs.len(), 2);
         for d in report.designs {
             let bytes = fs::read(d.output).unwrap();
@@ -1072,14 +1086,57 @@ mod tests {
     }
 
     #[test]
-    fn export_rejects_more_than_sixteen_json_files() {
+    fn export_rejects_more_designs_than_a_disk_holds() {
         let dir = temp_test_dir("too_many");
         fs::create_dir_all(&dir).unwrap();
-        for idx in 0..7 {
+        for idx in 0..25 {
             fs::write(dir.join(format!("{idx:02}.json")), "{}").unwrap();
         }
-        let err = export_single_menu_disk(&dir, &DiskExportOptions::default()).unwrap_err();
-        assert!(err.to_string().contains("at most 6"));
+        let err = export_disk(&dir, &DiskExportOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("at most 24"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_spills_past_six_designs_and_cleans_up_when_the_folder_shrinks() {
+        let dir = temp_test_dir("spill");
+        fs::create_dir_all(&dir).unwrap();
+        for idx in 1..=14 {
+            fs::write(dir.join(format!("d{idx:02}.json")), sample_json("D")).unwrap();
+        }
+        let report = export_disk(&dir, &DiskExportOptions::default()).unwrap();
+        assert_eq!(report.designs.len(), 14);
+        for (idx, design) in report.designs.iter().enumerate() {
+            let (menu, slot) = (idx / 6 + 1, idx % 6 + 1);
+            assert_eq!(
+                design.output,
+                dir.join(format!("MENU_{menu:02}/DES{menu:02}_{slot:02}.SHV"))
+            );
+            let name = crate::shv::read_shv_name(&fs::read(&design.output).unwrap()).unwrap();
+            assert_eq!(name, format!("d{:02}", idx + 1));
+        }
+        for (menu, count) in [(1, 6), (2, 6), (3, 2), (4, 0u8)] {
+            let mhv = fs::read(dir.join(format!("MENU_{menu:02}/MENU_{menu:02}.MHV"))).unwrap();
+            let expected: Vec<u8> = (1..=36).map(|n| if n <= count { n } else { 0 }).collect();
+            assert_eq!(&mhv[0x0119..0x013d], expected);
+        }
+        let enabled = |dir: &Path| {
+            let phv = fs::read(dir.join(ROOT_MENU_FILE)).unwrap();
+            [5, 10, 15, 20].map(|offset| phv[0x04e4 + offset])
+        };
+        assert_eq!(enabled(&dir), [1, 1, 1, 0]);
+
+        for idx in 3..=14 {
+            fs::remove_file(dir.join(format!("d{idx:02}.json"))).unwrap();
+        }
+        export_disk(&dir, &DiskExportOptions::default()).unwrap();
+        assert!(dir.join("MENU_01/DES01_02.SHV").is_file());
+        assert!(!dir.join("MENU_01/DES01_03.SHV").exists());
+        assert!(!dir.join("MENU_02/DES02_01.SHV").exists());
+        assert!(!dir.join("MENU_03/DES03_02.SHV").exists());
+        // A Menu 1 disk keeps the block verified on the machine.
+        let phv = fs::read(dir.join(ROOT_MENU_FILE)).unwrap();
+        assert_eq!(&phv[0x04e4..0x04f9], &PHV_HITBOX_BLOCK);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1090,12 +1147,12 @@ mod tests {
         fs::write(dir.join("b.json"), sample_json("Beta")).unwrap();
         fs::write(dir.join("A.json"), sample_json("Alpha")).unwrap();
 
-        let report = export_single_menu_disk(&dir, &DiskExportOptions::default()).unwrap();
+        let report = export_disk(&dir, &DiskExportOptions::default()).unwrap();
         assert_eq!(report.designs.len(), 2);
         assert!(dir.join(ROOT_MENU_FILE).is_file());
-        assert!(dir.join(MENU_DIR).join(MENU_FILE).is_file());
-        assert!(dir.join(MENU_DIR).join("DES01_01.SHV").is_file());
-        assert!(dir.join(MENU_DIR).join("DES01_02.SHV").is_file());
+        assert!(dir.join("MENU_01").join("MENU_01.MHV").is_file());
+        assert!(dir.join("MENU_01").join("DES01_01.SHV").is_file());
+        assert!(dir.join("MENU_01").join("DES01_02.SHV").is_file());
         assert!(dir.join("MENU_02").join("MENU_02.MHV").is_file());
         assert!(dir.join("MENU_03").join("MENU_03.MHV").is_file());
         assert!(dir.join("MENU_04").join("MENU_04.MHV").is_file());
@@ -1110,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn export_single_menu_disk_from_designs_respects_custom_order_and_labels() {
+    fn export_disk_from_designs_respects_custom_order_and_labels() {
         let dir = temp_test_dir("custom_order");
         fs::create_dir_all(&dir).unwrap();
 
@@ -1123,7 +1180,7 @@ mod tests {
             menu_label: "Custom Menu".to_owned(),
             ..DiskExportOptions::default()
         };
-        let report = export_single_menu_disk_from_designs(&dir, &designs, &options).unwrap();
+        let report = export_disk_from_designs(&dir, &designs, &options).unwrap();
         assert_eq!(report.designs.len(), 2);
         assert_eq!(report.designs[0].slot, 1);
         assert_eq!(report.designs[0].label, "SecondFirst");
@@ -1132,10 +1189,10 @@ mod tests {
 
         let phv = fs::read(dir.join(ROOT_MENU_FILE)).unwrap();
         assert!(phv[0x5a..0x72].starts_with(b"Custom Disk"));
-        let mhv = fs::read(dir.join(MENU_DIR).join(MENU_FILE)).unwrap();
+        let mhv = fs::read(dir.join("MENU_01").join("MENU_01.MHV")).unwrap();
         assert!(mhv[0x56..0x62].starts_with(b"Custom Menu"));
         assert_eq!(
-            crate::shv::read_shv_name(&fs::read(dir.join(MENU_DIR).join("DES01_01.SHV")).unwrap())
+            crate::shv::read_shv_name(&fs::read(dir.join("MENU_01").join("DES01_01.SHV")).unwrap())
                 .unwrap(),
             "SecondFirst"
         );

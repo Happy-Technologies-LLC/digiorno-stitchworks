@@ -905,6 +905,9 @@ enum EdgeState {
     Done,
 }
 
+/// Millimetres of hidden running stitch worth sewing to shorten a jump by 1 mm.
+const EXIT_GAP_WEIGHT: f64 = 3.0;
+
 pub(crate) fn auto_route_satin_columns(
     columns: &[PreparedSatin],
     start_hint: Option<Pt>,
@@ -1388,13 +1391,22 @@ pub(crate) fn auto_route_satin_columns(
                     .unwrap_or(&v_start)
             } else {
                 let (d_from_start, _) = graph_dijkstra(n_verts, &vert_adj, v_start);
+                let next_verts = ordered_cids[comp_pos + 1..]
+                    .iter()
+                    .find(|&&ncid| !comp_edges[ncid].is_empty())
+                    .map(|&ncid| &comp_verts[ncid]);
+                // A distant exit keeps the hidden return runs short, but not
+                // at the price of a long jump back across finished stitches.
+                let score = |v: usize| {
+                    let p = node_positions[v];
+                    let gap = next_verts
+                        .and_then(|vs| vs.iter().map(|&n| p.dist(node_positions[n])).reduce(f64::min))
+                        .unwrap_or(0.0);
+                    d_from_start[v] + 0.15 * p.x - EXIT_GAP_WEIGHT * gap
+                };
                 *cvs.iter()
                     .filter(|&&v| cvs.len() <= 1 || v != v_start)
-                    .max_by(|&&a, &&b| {
-                        let sa = d_from_start[a] + 0.15 * node_positions[a].x;
-                        let sb = d_from_start[b] + 0.15 * node_positions[b].x;
-                        sa.total_cmp(&sb)
-                    })
+                    .max_by(|&&a, &&b| score(a).total_cmp(&score(b)))
                     .unwrap_or(&v_start)
             };
             (v_start, v_root)
@@ -1902,6 +1914,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn branched_shape_exits_beside_the_next_shape() {
+        // A tall T whose far tip points away from the next column.
+        let columns = [
+            make_bar_satin(0, Pt::new(0.0, 0.0), Pt::new(0.0, 30.0), 1.2),
+            make_bar_satin(1, Pt::new(0.0, 0.0), Pt::new(-8.0, 0.0), 1.2),
+            make_bar_satin(2, Pt::new(0.0, 0.0), Pt::new(8.0, 0.0), 1.2),
+            make_bar_satin(3, Pt::new(12.0, -4.0), Pt::new(20.0, -4.0), 1.2),
+        ];
+        let moves =
+            auto_route_satin_columns(&columns, Some(Pt::new(-9.0, 0.0)), None, 2.0, true);
+        let at = |m: &AttributedMove| match m.mv {
+            EmittedMove::Stitch(p) | EmittedMove::Jump(p) | EmittedMove::Trim(p) => p,
+        };
+        let travel: Vec<f64> = moves
+            .windows(2)
+            .filter(|w| !matches!(w[1].mv, EmittedMove::Stitch(_)))
+            .map(|w| at(&w[0]).dist(at(&w[1])))
+            .collect();
+        assert_eq!(travel.len(), 1, "{travel:?}");
+        assert!(travel[0] < 8.0, "{travel:?}");
     }
 
     #[test]

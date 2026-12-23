@@ -4,8 +4,9 @@ mod resize;
 
 use crate::color::{Rgb, SHV_PALETTE};
 use crate::disk::{
-    DiskDesignInput, DiskExportOptions, MHV_PREVIEW_HEIGHT, MHV_PREVIEW_WIDTH, build_menu_assets,
-    export_single_menu_disk_from_designs, load_disk_designs, render_mhv_preview_pixels,
+    DiskDesignInput, DiskExportOptions, MAX_DISK_DESIGNS, MAX_MENU_DESIGNS, MENU_COUNT,
+    MHV_PREVIEW_HEIGHT, MHV_PREVIEW_WIDTH, build_menu_assets, export_disk_from_designs,
+    load_disk_designs, render_mhv_preview_pixels,
 };
 use crate::gotek::{
     GotekDeviceCandidate, SLOT_COUNT, SlotDesignFile, SlotInspection, create_designer_disk_image,
@@ -509,7 +510,6 @@ struct Designer1App {
     name_override: String,
     disk_title: String,
     menu_label: String,
-    phv_selected_menu: u8,
     scale: f64,
     center: bool,
     input_y_axis: InputYAxis,
@@ -595,7 +595,6 @@ impl Default for Designer1App {
             name_override: String::new(),
             disk_title: "Designer 1 Disk".to_owned(),
             menu_label: "Menu 1".to_owned(),
-            phv_selected_menu: 1,
             scale: 1.0,
             center: true,
             input_y_axis: InputYAxis::Down,
@@ -1134,7 +1133,9 @@ impl Designer1App {
                 Key::Num5,
                 Key::Num6,
             ];
-            for (idx, key) in slot_keys.into_iter().enumerate() {
+            let first = self.viewed_menu_range().start;
+            for (offset, key) in slot_keys.into_iter().enumerate() {
+                let idx = first + offset;
                 if idx < self.disk_designs.len() && ctx.input(|i| i.key_pressed(key)) {
                     self.select_disk_design(idx);
                     return;
@@ -1153,8 +1154,11 @@ impl Designer1App {
                 self.path_view.show_cm_grid = !self.path_view.show_cm_grid;
             }
             if ctx.input(|i| i.key_pressed(Key::J)) {
-                self.embroidery.enabled = false;
-                self.path_view.show_jumps = !self.path_view.show_jumps;
+                if self.embroidery.enabled {
+                    self.embroidery.toggle_travel();
+                } else {
+                    self.path_view.show_jumps = !self.path_view.show_jumps;
+                }
             }
             if ctx.input(|i| i.key_pressed(Key::H)) {
                 self.embroidery.enabled = false;
@@ -1505,6 +1509,43 @@ impl Designer1App {
         });
     }
 
+    /// Menu (`1..=4`) holding the selected design; the LCD grid shows this menu.
+    fn viewed_menu(&self) -> u8 {
+        (self.selected_disk_index.unwrap_or(0) / MAX_MENU_DESIGNS) as u8 + 1
+    }
+
+    /// Indices into `disk_designs` shown by [`Self::viewed_menu`].
+    fn viewed_menu_range(&self) -> std::ops::Range<usize> {
+        self.menu_range(self.viewed_menu())
+    }
+
+    fn menu_range(&self, menu: u8) -> std::ops::Range<usize> {
+        let len = self.disk_designs.len();
+        let start = (usize::from(menu) - 1) * MAX_MENU_DESIGNS;
+        start.min(len)..(start + MAX_MENU_DESIGNS).min(len)
+    }
+
+    /// Designs the current Gotek scope writes. A folder that fits one menu can go to any menu;
+    /// a larger folder sends each menu its own six designs.
+    fn gotek_scope_designs(&self) -> &[DiskDesignInput] {
+        match self.gotek_export_mode.menu_index() {
+            Some(menu) if self.disk_designs.len() > MAX_MENU_DESIGNS => {
+                &self.disk_designs[self.menu_range(menu)]
+            }
+            _ => &self.disk_designs,
+        }
+    }
+
+    /// On-disk name of a design, following the Gotek scope when the folder fits one menu.
+    fn disk_design_code(&self, item: &DiskDesignInput) -> String {
+        let menu = self
+            .gotek_export_mode
+            .menu_index()
+            .filter(|_| self.disk_designs.len() <= MAX_MENU_DESIGNS)
+            .unwrap_or_else(|| item.menu_index());
+        format!("DES{menu:02}_{:02}", item.menu_slot())
+    }
+
     fn source_breadcrumb(&self) -> String {
         if let Some((slot, path)) = &self.gotek_preview_source {
             let file = Path::new(path)
@@ -1519,7 +1560,7 @@ impl Designer1App {
                 .and_then(|name| name.to_str())
                 .map(str::to_owned)
                 .unwrap_or_else(|| root.display().to_string());
-            return format!("{folder} · {}/6", self.disk_designs.len());
+            return format!("{folder} · {}/{MAX_DISK_DESIGNS}", self.disk_designs.len());
         }
         if let Some(path) = &self.input_path {
             let file = path
@@ -1611,13 +1652,13 @@ impl Designer1App {
                     .spacing([16.0, 6.0])
                     .show(ui, |ui| {
                         let rows = [
-                            ("1 – 6", "Select menu slot 1–6 (Folder mode)"),
+                            ("1 – 6", "Select slot 1–6 in the current menu (Folder mode)"),
                             ("Space", "Play / pause stitch simulation"),
                             ("← / →", "Step -1 / +1 machine stitch (Shift: ±10)"),
                             ("[ / ]", "Jump to previous / next color stop"),
                             ("V", "Switch between 2D and 3D"),
                             ("G", "Toggle 1 cm grid in 2D"),
-                            ("J", "Toggle jump & trim stitch lines"),
+                            ("J", "Toggle jump lines in 2D or loose jump thread in 3D"),
                             ("H", "Cycle color mode (RGB / 4bpp / Heatmap)"),
                             ("F", "Fit design in canvas"),
                             ("F5 / Ctrl+R", "Reload active SVG or disk folder"),
@@ -1736,6 +1777,23 @@ impl Designer1App {
             if folder_mode && self.lcd_view == LcdView::MhvGrid {
                 ui.add_space(6.0);
                 let total = self.disk_designs.len();
+                if total > MAX_MENU_DESIGNS {
+                    let menus = (1..=total.div_ceil(MAX_MENU_DESIGNS) as u8)
+                        .map(|menu| {
+                            (
+                                menu,
+                                ["Menu 1", "Menu 2", "Menu 3", "Menu 4"][usize::from(menu) - 1],
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let current = self.viewed_menu();
+                    let mut menu = current;
+                    segmented_control(ui, theme, "lcd_menu_page", &mut menu, &menus);
+                    if menu != current {
+                        self.select_disk_design(self.menu_range(menu).start);
+                    }
+                    ui.add_space(4.0);
+                }
                 let active_pos = self.selected_disk_index.map_or(0, |i| i + 1);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(format!("{active_pos} / {total}")));
@@ -1749,7 +1807,7 @@ impl Designer1App {
                                 can_next,
                                 egui::Button::new(format!("Move {}", icons::CARET_RIGHT)),
                             )
-                            .on_hover_text("Move design later in the 3×2 menu grid")
+                            .on_hover_text("Move design later, into the next menu after slot 6")
                             .clicked()
                         {
                             self.move_selected_disk_design(1);
@@ -1759,7 +1817,9 @@ impl Designer1App {
                                 can_prev,
                                 egui::Button::new(format!("{} Move", icons::CARET_LEFT)),
                             )
-                            .on_hover_text("Move design earlier in the 3×2 menu grid")
+                            .on_hover_text(
+                                "Move design earlier, into the previous menu before slot 1",
+                            )
                             .clicked()
                         {
                             self.move_selected_disk_design(-1);
@@ -1806,8 +1866,10 @@ impl Designer1App {
     }
 
     fn draw_interactive_mhv_lcd(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let page = self.viewed_menu_range();
         if self.mhv_texture_dirty || self.mhv_texture.is_none() {
-            match render_mhv_preview_pixels(&self.disk_designs, self.show_color_debug) {
+            match render_mhv_preview_pixels(&self.disk_designs[page.clone()], self.show_color_debug)
+            {
                 Ok(pixels) => {
                     let image = build_rotated_4bpp_color_image(
                         &pixels,
@@ -1864,8 +1926,8 @@ impl Designer1App {
         if let Some(pos) = hover_pos {
             let col = ((pos.x - draw_rect.left()) / tile_w).clamp(0.0, 2.0) as usize;
             let row = ((pos.y - draw_rect.top()) / tile_h).clamp(0.0, 1.0) as usize;
-            let idx = row * 3 + col;
-            if idx < self.disk_designs.len() {
+            let idx = page.start + row * 3 + col;
+            if page.contains(&idx) {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 if Some(idx) != self.selected_disk_index {
                     let hover_rect = Rect::from_min_size(
@@ -1886,8 +1948,9 @@ impl Designer1App {
             }
         }
         if let Some(selected) = self.selected_disk_index {
-            let col = (selected % 3) as f32;
-            let row = (selected / 3) as f32;
+            let cell = selected - page.start.min(selected);
+            let col = (cell % 3) as f32;
+            let row = (cell / 3) as f32;
             let tile_rect = Rect::from_min_size(
                 Pos2::new(
                     draw_rect.left() + col * tile_w,
@@ -1909,8 +1972,8 @@ impl Designer1App {
         {
             let col = ((pos.x - draw_rect.left()) / tile_w).clamp(0.0, 2.0) as usize;
             let row = ((pos.y - draw_rect.top()) / tile_h).clamp(0.0, 1.0) as usize;
-            let idx = row * 3 + col;
-            if idx < self.disk_designs.len() {
+            let idx = page.start + row * 3 + col;
+            if page.contains(&idx) {
                 self.select_disk_design(idx);
             }
         }
@@ -1959,14 +2022,15 @@ impl Designer1App {
             None
         };
         let mut clicked_menu = None;
-        for idx in 1..=4u8 {
+        for idx in 1..=MENU_COUNT as u8 {
             let y0 = top_start + (idx - 1) as f32 * row_h;
             let btn_rect = Rect::from_min_size(
                 Pos2::new(rect.left() + 14.0, y0),
                 Vec2::new(rect.width() - 28.0, (row_h - 8.0).max(18.0)),
             );
-            let is_active = self.phv_selected_menu == idx;
-            let is_hovered = hover_pos.is_some_and(|pos| btn_rect.contains(pos));
+            let count = self.menu_range(idx).len();
+            let is_active = self.viewed_menu() == idx;
+            let is_hovered = count > 0 && hover_pos.is_some_and(|pos| btn_rect.contains(pos));
             if is_hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -1990,7 +2054,6 @@ impl Designer1App {
             } else {
                 format!("MENU {idx}")
             };
-            let count = if idx == 1 { self.disk_designs.len() } else { 0 };
             painter.text(
                 Pos2::new(btn_rect.left() + 10.0, btn_rect.center().y),
                 egui::Align2::LEFT_CENTER,
@@ -2001,11 +2064,13 @@ impl Designer1App {
             painter.text(
                 Pos2::new(btn_rect.right() - 10.0, btn_rect.center().y),
                 egui::Align2::RIGHT_CENTER,
-                format!("[{count}/6]"),
+                format!("[{count}/{MAX_MENU_DESIGNS}]"),
                 egui::FontId::monospace(11.0),
                 mhv_preview_color(1),
             );
-            if response.clicked()
+            if count > 0
+                && !is_active
+                && response.clicked()
                 && let Some(pos) = response.interact_pointer_pos()
                 && btn_rect.contains(pos)
             {
@@ -2013,7 +2078,7 @@ impl Designer1App {
             }
         }
         if let Some(menu) = clicked_menu {
-            self.phv_selected_menu = menu;
+            self.select_disk_design(self.menu_range(menu).start);
         }
     }
 
@@ -3395,6 +3460,7 @@ impl Designer1App {
                     let mut font = ov
                         .font
                         .or_else(|| standalone_idx.map(|i| next_recipe.extra_lettering[i].font))
+                        .or(el.inline_font)
                         .unwrap_or_default();
                     ui.horizontal(|ui| {
                         ui.label("Font");
@@ -3914,7 +3980,15 @@ impl Designer1App {
                 }
                 ui.add_space(4.0);
                 if let Some(menu_index) = self.gotek_export_mode.menu_index() {
-                    ui.label(format!("Replace Menu {menu_index} only"));
+                    if self.disk_designs.len() <= MAX_MENU_DESIGNS {
+                        ui.label(format!("Replace Menu {menu_index} only"));
+                    } else if self.gotek_scope_designs().is_empty() {
+                        ui.label(format!("This folder has no designs for Menu {menu_index}"));
+                    } else {
+                        ui.label(format!(
+                            "Replace Menu {menu_index} only, with this folder's Menu {menu_index} designs"
+                        ));
+                    }
                 } else {
                     ui.label("Replace all menus and files in this slot");
                 }
@@ -4146,8 +4220,7 @@ impl Designer1App {
         if let Some(idx) = self.selected_disk_index
             && let Some(item) = self.disk_designs.get(idx)
         {
-            let menu_index = self.gotek_export_mode.menu_index().unwrap_or(1);
-            return format!("DES{menu_index:02}_{:02}", item.slot);
+            return self.disk_design_code(item);
         }
         if self.loaded_shv_path.is_some() {
             return "SHV".to_owned();
@@ -4726,14 +4799,13 @@ impl Designer1App {
             item.label = effective.clone();
             item.design.name = effective;
             let design = item.design.clone();
-            let slot = item.slot;
             let label = item.label.clone();
             match self.rebuild_from_design(design) {
                 Ok(()) => {
                     self.mhv_texture_dirty = true;
                     self.shv_texture_dirty = true;
-                    let menu_index = self.gotek_export_mode.menu_index().unwrap_or(1);
-                    self.status = format!("Updated DES{menu_index:02}_{slot:02} label: {label}");
+                    let code = self.disk_design_code(&self.disk_designs[idx]);
+                    self.status = format!("Updated {code} label: {label}");
                 }
                 Err(err) => {
                     self.error = Some(err.to_string());
@@ -4772,8 +4844,8 @@ impl Designer1App {
         self.selected_disk_index = Some(target);
         self.mhv_texture_dirty = true;
         self.gotek_pending_confirm = None;
-        let label = &self.disk_designs[target].label;
-        self.status = format!("Moved {label} to slot {}.", target + 1);
+        let item = &self.disk_designs[target];
+        self.status = format!("Moved {} to {}.", item.label, self.disk_design_code(item));
     }
 
     fn load_folder(&mut self, path: PathBuf) {
@@ -4832,8 +4904,8 @@ impl Designer1App {
         let switching_design = self.selected_disk_index != Some(idx);
         let mut design = item.design.clone();
         design.name = item.label.clone();
-        let slot = item.slot;
         let label = item.label.clone();
+        let previous_menu = self.viewed_menu();
         let svg_rep = if is_svg_path(&item.source) {
             compile_svg_file(&item.source, &self.load_options(), None).ok()
         } else {
@@ -4842,6 +4914,7 @@ impl Designer1App {
         match self.rebuild_from_design(design) {
             Ok(()) => {
                 self.selected_disk_index = Some(idx);
+                self.mhv_texture_dirty |= self.viewed_menu() != previous_menu;
                 self.svg_report = svg_rep;
                 if switching_design {
                     self.embroidery.new_design();
@@ -4869,8 +4942,7 @@ impl Designer1App {
                 self.stitch_scrub_pct = 100.0;
                 self.stitch_playing = false;
                 self.shv_texture_dirty = true;
-                let menu_index = self.gotek_export_mode.menu_index().unwrap_or(1);
-                self.status = format!("Selected DES{menu_index:02}_{slot:02}: {label}");
+                self.status = format!("Selected {}: {label}", self.disk_design_code(&item));
             }
             Err(err) => {
                 self.error = Some(err.to_string());
@@ -5115,8 +5187,7 @@ impl Designer1App {
             self.error = Some("Open a disk root folder first.".to_owned());
             return;
         };
-        match export_single_menu_disk_from_designs(&root, &self.disk_designs, &self.disk_options())
-        {
+        match export_disk_from_designs(&root, &self.disk_designs, &self.disk_options()) {
             Ok(report) => {
                 self.status = format!(
                     "Exported {} to {}",
@@ -5414,7 +5485,7 @@ impl Designer1App {
 
     fn can_write_gotek_slot(&self) -> bool {
         self.disk_root.is_some()
-            && !self.disk_designs.is_empty()
+            && !self.gotek_scope_designs().is_empty()
             && self.current_gotek_device().is_some()
             && self.gotek_write_job.is_none()
             && (self.gotek_export_mode.menu_index().is_none()
@@ -5446,7 +5517,7 @@ impl Designer1App {
             ));
         }
         let expected: Vec<String> = self
-            .disk_designs
+            .gotek_scope_designs()
             .iter()
             .map(|design| design.label.clone())
             .collect();
@@ -5460,21 +5531,6 @@ impl Designer1App {
             inspection.design_names.as_slice()
         };
         let comparison = compare_design_names(existing, &expected);
-        if target_menu.is_none() {
-            let extra_menus_count: usize = inspection
-                .menus
-                .iter()
-                .filter(|menu| menu.index > 1)
-                .map(|menu| menu.design_names.len())
-                .sum();
-            if extra_menus_count > 0 {
-                return Some(format!(
-                    "Whole-slot write will erase {} ({} in Menus 2–4).",
-                    design_count(comparison.removed.len()),
-                    extra_menus_count
-                ));
-            }
-        }
         if !comparison.removed.is_empty() {
             return Some(format!(
                 "This write will remove {}: {}.",
@@ -5495,6 +5551,12 @@ impl Designer1App {
             self.error = Some("Enter a Gotek device path or bank file.".to_owned());
             return;
         };
+        if let Some(menu) = self.gotek_export_mode.menu_index()
+            && self.gotek_scope_designs().is_empty()
+        {
+            self.error = Some(format!("This folder has no designs for Menu {menu}."));
+            return;
+        }
         if !self.can_write_gotek_slot() {
             self.error = Some(
                 "Wait for a complete Designer 1 slot inspection, or switch scope to Whole."
@@ -5522,7 +5584,7 @@ impl Designer1App {
             return;
         };
         let options = self.disk_options();
-        let disk_designs = self.disk_designs.clone();
+        let disk_designs = self.gotek_scope_designs().to_vec();
         let inspection = self.gotek_slot_inspection.clone();
         let image = temp_gotek_image_path(slot);
         let (tx, rx) = mpsc::channel();
@@ -5543,8 +5605,7 @@ impl Designer1App {
                 });
                 match mode.menu_index() {
                     None => {
-                        let export =
-                            export_single_menu_disk_from_designs(&root, &disk_designs, &options)?;
+                        let export = export_disk_from_designs(&root, &disk_designs, &options)?;
                         create_designer_disk_image(&root, &export.written_files, &image, None)?;
                         write_and_verify_slot(&device, slot, &image, &tx)?;
                         Ok(format!("Slot {slot:03} written and verified"))
@@ -5635,7 +5696,7 @@ impl Designer1App {
 
     fn show_gotek_slot_info(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
         let expected = self
-            .disk_designs
+            .gotek_scope_designs()
             .iter()
             .map(|design| design.label.clone())
             .collect::<Vec<_>>();
@@ -8045,6 +8106,10 @@ mod tests {
         assert!(!app.embroidery.enabled);
         assert_eq!(app.visible_stitches, app.stitch_steps.len() - 1);
         key(&mut app, Key::V);
+        let path_jumps = app.path_view.show_jumps;
+        key(&mut app, Key::J);
+        assert!(app.embroidery.enabled);
+        assert_eq!(app.path_view.show_jumps, path_jumps);
         key(&mut app, Key::H);
         assert!(!app.embroidery.enabled);
         assert_eq!(app.path_view.color_mode, CanvasColorMode::Machine4Bpp);
@@ -8149,6 +8214,58 @@ mod tests {
         assert_eq!(app.disk_designs[0].slot, 1);
         assert_eq!(app.disk_designs[1].label, "Alpha");
         assert_eq!(app.disk_designs[1].slot, 2);
+    }
+
+    #[test]
+    fn folders_past_six_designs_page_through_menus() {
+        let mut app = Designer1App {
+            disk_root: Some(PathBuf::from("disk")),
+            disk_designs: (1..=8)
+                .map(|slot| DiskDesignInput {
+                    slot,
+                    source: PathBuf::from(format!("{slot}.json")),
+                    label: format!("D{slot}"),
+                    design: sample_design("D", 100),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        app.select_disk_design(5);
+        app.mhv_texture_dirty = false;
+        assert_eq!(app.viewed_menu_range(), 0..6);
+        assert_eq!(app.active_slot_badge(), "DES01_06");
+
+        app.move_selected_disk_design(1);
+        assert_eq!(app.viewed_menu(), 2);
+        assert_eq!(app.viewed_menu_range(), 6..8);
+        assert_eq!(app.active_slot_badge(), "DES02_01");
+        assert!(app.mhv_texture_dirty);
+
+        app.mhv_texture_dirty = false;
+        app.select_disk_design(0);
+        assert!(app.mhv_texture_dirty);
+
+        // Each targeted menu receives its own share of a spilled folder.
+        app.gotek_export_mode = GotekExportMode::Menu2;
+        assert_eq!(app.gotek_scope_designs().len(), 2);
+        app.gotek_export_mode = GotekExportMode::Menu3;
+        assert!(app.gotek_scope_designs().is_empty());
+        app.gotek_export_mode = GotekExportMode::SingleMenu;
+        assert_eq!(app.gotek_scope_designs().len(), 8);
+
+        // Six or fewer can still be sent to any menu.
+        app.disk_designs.truncate(6);
+        app.gotek_export_mode = GotekExportMode::Menu3;
+        assert_eq!(app.gotek_scope_designs().len(), 6);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions());
+        app.apply_visuals(&ctx);
+        for view in [LcdView::MhvGrid, LcdView::PhvRoot] {
+            app.lcd_view = view;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.show_app_ui(ui));
+            check_narrow_layout(&mut app);
+        }
     }
 
     #[test]
@@ -8593,12 +8710,9 @@ mod tests {
         app.load_folder(folder.clone());
         assert_eq!(app.disk_designs.len(), 2);
 
-        let export = export_single_menu_disk_from_designs(
-            &disk_dir,
-            &app.disk_designs,
-            &DiskExportOptions::default(),
-        )
-        .unwrap();
+        let export =
+            export_disk_from_designs(&disk_dir, &app.disk_designs, &DiskExportOptions::default())
+                .unwrap();
         let slot_img = dir.path().join("slot01.img");
         create_designer_disk_image(&disk_dir, &export.written_files, &slot_img, None).unwrap();
         let blank_img = dir.path().join("blank.img");

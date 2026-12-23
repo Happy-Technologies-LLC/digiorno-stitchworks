@@ -22,7 +22,15 @@ pub(super) struct Scene {
 }
 
 impl Scene {
-    pub fn build(design: &Design, steps: &[ShvStep], thread_indices: &[usize]) -> Self {
+    /// `travel` also lays down the untrimmed thread carried between two parts
+    /// of the same color stop. It keeps its place in the sewing order, so
+    /// later stitches bury it.
+    pub fn build(
+        design: &Design,
+        steps: &[ShvStep],
+        thread_indices: &[usize],
+        travel: bool,
+    ) -> Self {
         let colors: Vec<_> = (0..design.threads.len())
             .map(|idx| crate::gui::thread_color(design, idx, true).to_array())
             .collect();
@@ -32,6 +40,7 @@ impl Scene {
             counts: Vec::with_capacity(steps.len() + 1),
         };
         scene.counts.push(0);
+        let mut last_sewn: Option<(usize, Pos2)> = None;
         for step in steps {
             let end = step.point_end;
             // A jump positions the needle for the *next* stitch. A color stop
@@ -39,18 +48,32 @@ impl Scene {
             if step.kind == ShvStepKind::Stitch && end >= 2 {
                 let a = &design.points[end - 2];
                 let b = &design.points[end - 1];
-                if a.command.is_positioning_move() && (a.x != b.x || a.y != b.y) {
-                    let start = pos2(a.x as f32, a.y as f32) * 0.1;
-                    let finish = pos2(b.x as f32, b.y as f32) * 0.1;
-                    scene.bounds.extend_with(start);
-                    scene.bounds.extend_with(finish);
-                    scene.stitches.push(Stitch {
-                        ends: [start.x, start.y, finish.x, finish.y],
-                        lift: [0.0; 3],
-                        color: colors[step.stop_index],
-                        source_thread: thread_indices[step.stop_index] as u32,
-                    });
+                let start = pos2(a.x as f32, a.y as f32) * 0.1;
+                let finish = pos2(b.x as f32, b.y as f32) * 0.1;
+                let mut lay = |from: Pos2, to: Pos2| {
+                    if from != to {
+                        scene.bounds.extend_with(from);
+                        scene.bounds.extend_with(to);
+                        scene.stitches.push(Stitch {
+                            ends: [from.x, from.y, to.x, to.y],
+                            lift: [0.0; 3],
+                            color: colors[step.stop_index],
+                            source_thread: thread_indices[step.stop_index] as u32,
+                        });
+                    }
+                };
+                if a.command.is_positioning_move() {
+                    // The moves from and back to the origin, and between
+                    // color stops, leave no thread across the design.
+                    if travel
+                        && let Some((stop, from)) = last_sewn
+                        && stop == step.stop_index
+                    {
+                        lay(from, start);
+                    }
+                    lay(start, finish);
                 }
+                last_sewn = Some((step.stop_index, finish));
             }
             scene.counts.push(scene.stitches.len() as u32);
         }
@@ -143,7 +166,7 @@ mod tests {
         let report = validate_generated_shv(&bytes).unwrap();
         let (mut design, steps) = decode_stitch_path(&bytes, &report);
         design.threads = source.threads;
-        let mut scene = Scene::build(&design, &steps, &[2, 4]);
+        let mut scene = Scene::build(&design, &steps, &[2, 4], false);
         scene.layer_stitches(0.18);
         // Each jump includes a trim. The repeated stitch and final return
         // to the origin also advance playback without creating geometry.
@@ -159,6 +182,44 @@ mod tests {
         assert_eq!(b.color, [235, 0, 0, 255]);
         assert_eq!(a.lift, [0.0; 3]);
         assert!(b.lift[1] > 0.0);
+    }
+
+    #[test]
+    fn travel_connects_parts_of_one_stop_in_sewing_order() {
+        let source = Design {
+            name: "Travel".into(),
+            threads: vec![
+                Thread::from_parts(Some("#123456".into()), None, None, None),
+                Thread::from_parts(Some("#009900".into()), None, None, None),
+            ],
+            points: [
+                (-40, 0, Jump),
+                (-20, 0, Stitch),
+                (20, 0, Jump),
+                (40, 0, Stitch),
+                (40, 0, ColorChange),
+                (0, -20, Jump),
+                (0, 20, Stitch),
+                (0, 20, End),
+            ]
+            .into_iter()
+            .map(|(x, y, command)| StitchPoint { x, y, command })
+            .collect(),
+        };
+        let (bytes, _) = build_shv_with_threads(&source, &Default::default()).unwrap();
+        let report = validate_generated_shv(&bytes).unwrap();
+        let (design, steps) = decode_stitch_path(&bytes, &report);
+        let ends = |travel| -> Vec<_> {
+            let scene = Scene::build(&design, &steps, &[0, 1], travel);
+            assert_eq!(scene.counts.len(), steps.len() + 1);
+            assert_eq!(*scene.counts.last().unwrap() as usize, scene.stitches.len());
+            scene.stitches.iter().map(|s| s.ends).collect()
+        };
+        let first = [-4.0, 0.0, -2.0, 0.0];
+        let second = [2.0, 0.0, 4.0, 0.0];
+        let crossing = [0.0, -2.0, 0.0, 2.0];
+        assert_eq!(ends(false), [first, second, crossing]);
+        assert_eq!(ends(true), [first, [-2.0, 0.0, 2.0, 0.0], second, crossing]);
     }
 
     #[test]
@@ -194,6 +255,7 @@ mod tests {
             },
             &[],
             &[],
+            false,
         );
         assert_eq!(scene.counts, [0]);
         assert!(scene.stitches.is_empty());

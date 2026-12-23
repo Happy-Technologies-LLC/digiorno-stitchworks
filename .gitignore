@@ -3,6 +3,7 @@ AGENTS.md
 *.SHV
 *.shv
 *.svg
+!/assets/fonts/night-court.svg
 *.json
 !Cargo.toml
 !README.md

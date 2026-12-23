@@ -610,7 +610,7 @@ fn build_bezpath_for_shape(node: Node<'_, '_>, tag: &str) -> Result<Option<BezPa
     }
 }
 
-fn flatten_bezpath(path: &BezPath, tolerance: f64) -> (Vec<Vec<Pt>>, Vec<bool>) {
+pub(super) fn flatten_bezpath(path: &BezPath, tolerance: f64) -> (Vec<Vec<Pt>>, Vec<bool>) {
     let mut subpaths: Vec<Vec<Pt>> = Vec::new();
     let mut closed_flags: Vec<bool> = Vec::new();
     let mut current: Vec<Pt> = Vec::new();
@@ -803,14 +803,15 @@ fn parse_inkstitch_element_attrs(node: Node<'_, '_>, label: Option<&str>) -> Ele
         ov.kind = Some(StitchKindChoice::Bean);
     }
 
-    // Native d1:* attributes (future-friendly)
-    if let Some(font) = node.attribute("d1:font") {
+    // roxmltree resolves namespaced attributes by URI and local name.
+    if let Some(font) = node.attribute(("urn:designer1", "font")).or_else(|| {
+        node.lookup_namespace_uri(Some("d1"))
+            .and_then(|uri| node.attribute((uri, "font")))
+    }) {
         ov.font = match font.trim() {
-            "block_satin" | "viking_sans_satin" => Some(EmbroideryFontId::VikingSansSatin),
-            "classic_serif" | "heritage_serif_satin" => Some(EmbroideryFontId::HeritageSerifSatin),
-            "micro_run" => Some(EmbroideryFontId::MicroRun),
-            "micro_bean" => Some(EmbroideryFontId::MicroBean),
-            _ => ov.font,
+            "viking_sans_satin" => Some(EmbroideryFontId::VikingSansSatin),
+            "heritage_serif_satin" => Some(EmbroideryFontId::HeritageSerifSatin),
+            slug => EmbroideryFontId::ALL.into_iter().find(|f| f.slug() == slug),
         };
     }
 

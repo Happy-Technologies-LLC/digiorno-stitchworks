@@ -571,7 +571,7 @@ pub fn create_updated_designer_menu_image(
     }
     let data = read_slot_bytes(device, slot)?;
     if !is_valid_fat12_1440(&data) {
-        bail!("slot {slot} is not a valid 1.44 MB FAT12 disk; use Single menu mode to replace it");
+        bail!("slot {slot} is not a valid 1.44 MB FAT12 disk; write the whole slot to replace it");
     }
     let (label, _) = read_root_entries(&data);
     let records = read_all_file_records(&data);
@@ -580,7 +580,7 @@ pub fn create_updated_designer_menu_image(
         .map(|record| record.path.clone())
         .collect::<Vec<_>>();
     if !is_designer1_disk(&paths) {
-        bail!("slot {slot} is not a complete Designer 1 disk; use Single menu mode to replace it");
+        bail!("slot {slot} is not a complete Designer 1 disk; write the whole slot to replace it");
     }
 
     let target_prefix = format!("MENU_{menu_index:02}/");

@@ -10,7 +10,7 @@ The `SHV` format remains partly empirical. The `PHV` and `MHV` structures below 
 
 ## Disk Layout
 
-A working single-menu disk currently contains:
+A disk currently contains:
 
 ```text
 MENU_SEL.PHV
@@ -20,6 +20,8 @@ MENU_01/
   ...
   MENU_01.MHV
 MENU_02/
+  DES02_01.SHV   (7th design, when present)
+  ...
   MENU_02.MHV
 MENU_03/
   MENU_03.MHV
@@ -31,7 +33,7 @@ Notes:
 
 - The machine expects all four `MENU_0X` directories to exist.
 - The machine supports up to 36 designs per menu across its supported grid/page layouts.
-- Current tooling intentionally uses the 3x2 large-icon layout and therefore writes up to 6 designs per menu.
+- Current tooling intentionally uses the 3x2 large-icon layout and therefore writes up to 6 designs per menu, 24 per disk. Designs fill Menu 1 first, then spill into Menus 2-4.
 - Any of `MENU_01` through `MENU_04` may be populated; unused menus still need their directory and `.MHV` file.
 
 ## PHV: `MENU_SEL.PHV`
@@ -82,7 +84,14 @@ Verified root-menu hitbox block:
 00
 ```
 
-This is currently treated as a fixed 21-byte structure. Matching the known-good bytes here was required for the generated disk to work correctly on the machine.
+This is a leading `01` followed by four 5-byte records, one per menu: `y, x, height, width, enabled`.
+The rectangles match the four buttons drawn in the genuine disk's root bitmap. On that disk only Menu 1
+is populated, and only its trailing flag is `01`.
+
+- Single-menu disks keep the bytes above, which were required for the disk to work on the machine.
+- When designs spill into Menus 2-4, the exporter also sets each populated menu's `enabled` byte
+  (offsets 10, 15 and 20). This is inferred from the genuine disk and not yet tested on the machine.
+- The leading `01` is unexplained and is written unchanged.
 
 ### PHV label encoding
 
@@ -95,7 +104,7 @@ This is currently treated as a fixed 21-byte structure. Matching the known-good 
 
 ## MHV: `MENU_0X/MENU_0X.MHV`
 
-Each `MHV` file defines a submenu screen. For `MENU_01`, this is the design grid. For `MENU_02` through `MENU_04`, the current exporter writes placeholder screens.
+Each `MHV` file defines a submenu screen. For `MENU_01`, this is the design grid. `MENU_02` through `MENU_04` use the same grid, and are empty screens when they have no designs.
 
 Verified layout:
 
@@ -124,8 +133,8 @@ The 36-byte block at `0x0119..0x013C` maps touch zones to design files.
 
 Current behavior:
 
-- `MENU_01` writes `01, 02, ...` for each populated design slot, then zero-fills the rest.
-- `MENU_02` through `MENU_04` currently write all zeros.
+- Each menu writes `01, 02, ...` for its own populated design slots, then zero-fills the rest.
+- Numbering restarts at `01` in every menu; an empty menu is all zeros.
 
 Example for a menu with two designs:
 
