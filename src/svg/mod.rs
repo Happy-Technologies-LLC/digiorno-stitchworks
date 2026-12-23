@@ -29,10 +29,12 @@ pub enum StitchKindChoice {
     Bean,
     Lettering,
     Ignore,
+    /// Drawn in the previews as a placement aid, never sewn.
+    Guide,
 }
 
 impl StitchKindChoice {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Auto,
         Self::Tatami,
         Self::SatinColumn,
@@ -41,6 +43,7 @@ impl StitchKindChoice {
         Self::Bean,
         Self::Lettering,
         Self::Ignore,
+        Self::Guide,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -53,6 +56,7 @@ impl StitchKindChoice {
             Self::Bean => "Bean Stitch",
             Self::Lettering => "Lettering",
             Self::Ignore => "Ignore",
+            Self::Guide => "Guide",
         }
     }
 
@@ -66,7 +70,12 @@ impl StitchKindChoice {
             Self::Bean => "Bean",
             Self::Lettering => "Text",
             Self::Ignore => "Ignored",
+            Self::Guide => "Guide",
         }
+    }
+
+    const fn is_sewn(self) -> bool {
+        !matches!(self, Self::Ignore | Self::Guide)
     }
 }
 
@@ -490,9 +499,21 @@ pub struct SvgElementSummary {
     pub(crate) satin_ends: Option<[(i32, i32); 2]>,
 }
 
+/// One outline of a [`StitchKindChoice::Guide`] shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Guide {
+    /// Centered `0.1 mm` Cartesian units, matching [`Design`] points.
+    pub points: Vec<[f32; 2]>,
+    pub closed: bool,
+    pub color: Rgb,
+    /// Capped at half opacity so stitches stay visible underneath.
+    pub fill: Option<(Rgb, f32)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SvgCompileReport {
     pub design: Design,
+    pub guides: Arc<[Guide]>,
     pub elements: Vec<SvgElementSummary>,
     pub warnings: Vec<String>,
     pub recipe: SvgStitchRecipe,
@@ -738,6 +759,7 @@ pub fn compile_svg_str(
             detected_kind: StitchKindChoice::Lettering,
             subpaths_mm: Vec::new(),
             closed_flags: Vec::new(),
+            fill: None,
             fill_rule: FillRule::NonZero,
             stroke_width_mm: 1.0,
             inline_defaults: ov,
@@ -782,13 +804,13 @@ pub fn compile_svg_str(
     } else if recipe.color_sort {
         let mut first_seen: HashMap<u8, usize> = HashMap::new();
         for item in &work_items {
-            if item.effective_kind != StitchKindChoice::Ignore {
+            if item.effective_kind.is_sewn() {
                 let idx = item.thread.shv_color().index;
                 first_seen.entry(idx).or_insert(item.order_idx);
             }
         }
         work_items.sort_by_key(|item| {
-            let group = if item.effective_kind == StitchKindChoice::Ignore {
+            let group = if !item.effective_kind.is_sewn() {
                 usize::MAX
             } else {
                 *first_seen
@@ -798,6 +820,9 @@ pub fn compile_svg_str(
             (group, item.order_idx)
         });
     }
+
+    // Sewing batches need neighboring items, so unsewn ones must not split them.
+    work_items.sort_by_key(|item| !item.effective_kind.is_sewn());
 
     let plan = Arc::new(StitchPlan {
         items: work_items,
@@ -922,7 +947,7 @@ fn emit_plan(
                 };
                 let end_hint = work_items[j..]
                     .iter()
-                    .find(|it| it.effective_kind != StitchKindChoice::Ignore)
+                    .find(|it| it.effective_kind.is_sewn())
                     .filter(|next_it| next_it.effective_color == batch_color)
                     .and_then(|next_it| entry_hint(next_it, batch_ref));
 
@@ -1177,7 +1202,7 @@ fn emit_plan(
 
         let item = &work_items[idx];
         let ov = recipe.elements.get(&item.element.id);
-        let generated = if item.effective_kind == StitchKindChoice::Ignore {
+        let generated = if !item.effective_kind.is_sewn() {
             Vec::new()
         } else {
             let item_start_hint = if active_color == Some(item.effective_color) {
@@ -1189,7 +1214,7 @@ fn emit_plan(
                 let item_ref = item_anchor_point(item, None);
                 work_items[idx + 1..]
                     .iter()
-                    .find(|it| it.effective_kind != StitchKindChoice::Ignore)
+                    .find(|it| it.effective_kind.is_sewn())
                     .filter(|next_it| next_it.effective_color == item.effective_color)
                     .and_then(|next_it| entry_hint(next_it, item_ref))
             } else {
@@ -1494,6 +1519,39 @@ fn emit_plan(
         })
         .collect();
 
+    let y_scale = match options.input_y_axis {
+        InputYAxis::Down => -unit_scale,
+        InputYAxis::Up => unit_scale,
+    };
+    let guides = work_items
+        .iter()
+        .filter(|item| item.effective_kind == StitchKindChoice::Guide)
+        .flat_map(|item| {
+            let el = &item.element;
+            let fill = el
+                .fill
+                .filter(|_| el.subpaths_mm.len() == 1)
+                .map(|(rgb, opacity)| (rgb, opacity.min(0.5) as f32));
+            el.subpaths_mm
+                .iter()
+                .zip(&el.closed_flags)
+                .map(move |(path, &closed)| Guide {
+                    points: path
+                        .iter()
+                        .map(|p| {
+                            [
+                                ((p.x - cx_mm) * unit_scale) as f32,
+                                ((p.y - cy_mm) * y_scale) as f32,
+                            ]
+                        })
+                        .collect(),
+                    closed,
+                    color: item.effective_color,
+                    fill,
+                })
+        })
+        .collect();
+
     let design = Design {
         name: name.to_owned(),
         threads,
@@ -1502,18 +1560,13 @@ fn emit_plan(
 
     Ok(SvgCompileReport {
         design,
+        guides,
         elements,
         warnings,
         recipe: recipe.clone(),
         recipe_path: None,
         center_mm: [cx_mm, cy_mm],
-        units_per_mm: [
-            unit_scale,
-            match options.input_y_axis {
-                InputYAxis::Down => -unit_scale,
-                InputYAxis::Up => unit_scale,
-            },
-        ],
+        units_per_mm: [unit_scale, y_scale],
         plan,
         hints: hints.into(),
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -1526,6 +1579,9 @@ fn compute_content_center_mm(parsed: &ParsedSvg) -> (f64, f64) {
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for el in &parsed.elements {
+        if el.detected_kind == StitchKindChoice::Guide {
+            continue;
+        }
         for sp in &el.subpaths_mm {
             for p in sp {
                 min_x = min_x.min(p.x);
@@ -1710,7 +1766,7 @@ fn digitize_element(
         .unwrap_or(RailReverseMode::Auto);
 
     match kind {
-        StitchKindChoice::Ignore => Vec::new(),
+        StitchKindChoice::Ignore | StitchKindChoice::Guide => Vec::new(),
         StitchKindChoice::Lettering | StitchKindChoice::Auto if el.text_block.is_some() => {
             let block = el.text_block.as_ref().expect("checked text_block");
             let text = ov
@@ -2132,6 +2188,7 @@ pub(crate) struct ParsedElement {
     pub detected_kind: StitchKindChoice,
     pub subpaths_mm: Vec<Vec<Pt>>,
     pub closed_flags: Vec<bool>,
+    pub fill: Option<(Rgb, f64)>,
     pub fill_rule: FillRule,
     pub stroke_width_mm: f64,
     pub inline_defaults: ElementOverride,
@@ -2492,6 +2549,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn guides_are_reported_without_changing_the_stitches() {
+        let sew = |guides: &str, recipe: &SvgStitchRecipe| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:inkstitch="http://inkstitch.org/namespace" width="50mm" height="50mm" viewBox="0 0 50 50">
+                <g fill="none" stroke="#0000ff" stroke-width="1.6">
+                  <path id="a" d="M10 10V30"/>{guides}<path id="b" d="M10 20H40"/>
+                </g></svg>"##
+            );
+            compile_svg_str(&svg, "guides", &LoadOptions::default(), recipe).unwrap()
+        };
+        let path = |r: &SvgCompileReport| {
+            let points = r.design.points.iter();
+            points.map(|p| (p.x, p.y, p.command.clone())).collect::<Vec<_>>()
+        };
+        let auto = SvgStitchRecipe::default();
+        let plain = sew("", &auto);
+        assert!(plain.guides.is_empty());
+
+        // An inherited label wins over every stitch setting. The far-off
+        // shape must not move the design's center either.
+        let marked = sew(
+            r##"<g inkscape:label="Strap [guide]" inkstitch:ignore_object="True" transform="translate(5 0)">
+              <rect width="4" height="6" style="fill:#aa0000;fill-opacity:0.8;stroke:none"/>
+              <path inkstitch:satin_column="True" stroke="#00ff00" d="M0 45H9"/>
+            </g>"##,
+            &auto,
+        );
+        assert!(path(&marked) == path(&plain));
+        assert_eq!(marked.design.threads.len(), 1);
+        let [strap, line] = &*marked.guides else {
+            panic!("{:?}", marked.guides)
+        };
+        assert_eq!(strap.fill, Some((Rgb::new(170, 0, 0), 0.5)));
+        assert!(strap.closed && !line.closed);
+        assert_eq!(line.color, Rgb::new(0, 255, 0));
+        for (point, wanted) in line.points.iter().zip([[5.0, 45.0], [14.0, 45.0]]) {
+            let page = marked.page_mm(*point);
+            assert!((page[0] - wanted[0]).hypot(page[1] - wanted[1]) < 1e-3);
+        }
+
+        let hole = r#"<circle id="hole" cx="25" cy="5" r="3"/>"#;
+        let ignored = format!(r#"<g inkstitch:ignore_object="true">{hole}</g>"#);
+        let ignored = sew(&ignored, &auto);
+        assert!(path(&ignored) == path(&plain));
+        assert!(ignored.guides.is_empty());
+
+        // The Stitcher can turn an ordinary shape into a guide.
+        assert!(path(&sew(hole, &auto)) != path(&plain));
+        let mut recipe = auto.clone();
+        recipe.elements.entry("hole".into()).or_default().kind = Some(StitchKindChoice::Guide);
+        let recipe = toml::from_str(&toml::to_string(&recipe).unwrap()).unwrap();
+        let chosen = sew(hole, &recipe);
+        assert!(path(&chosen) == path(&plain));
+        assert_eq!(chosen.guides.len(), 1);
     }
 
     #[test]

@@ -33,7 +33,7 @@ use crate::shv::{
 };
 use crate::svg::{
     EmbroideryFontId, LetterTrimMode, RailReverseMode, StandaloneLettering, StitchKindChoice,
-    SvgCompileReport, SvgElementSummary, SvgStitchRecipe, UnderlayMode, compile_svg_file,
+    Guide, SvgCompileReport, SvgElementSummary, SvgStitchRecipe, UnderlayMode, compile_svg_file,
     is_svg_path, save_sidecar_recipe, sidecar_recipe_path,
 };
 use crate::updater::{self, PreparedUpdate, UpdateInfo};
@@ -1160,6 +1160,9 @@ impl Designer1App {
                     self.path_view.show_jumps = !self.path_view.show_jumps;
                 }
             }
+            if ctx.input(|i| i.key_pressed(Key::U)) {
+                self.path_view.show_guides = !self.path_view.show_guides;
+            }
             if ctx.input(|i| i.key_pressed(Key::H)) {
                 self.embroidery.enabled = false;
                 self.path_view.color_mode = self.path_view.color_mode.next();
@@ -1659,6 +1662,7 @@ impl Designer1App {
                             ("V", "Switch between 2D and 3D"),
                             ("G", "Toggle 1 cm grid in 2D"),
                             ("J", "Toggle jump lines in 2D or loose jump thread in 3D"),
+                            ("U", "Toggle placement guides"),
                             ("H", "Cycle color mode (RGB / 4bpp / Heatmap)"),
                             ("F", "Fit design in canvas"),
                             ("F5 / Ctrl+R", "Reload active SVG or disk folder"),
@@ -3163,6 +3167,12 @@ impl Designer1App {
                     .selected_text(mode_choice.label())
                     .show_ui(ui, |ui| {
                         for opt in StitchKindChoice::ALL {
+                            // Guides are drawn from outlines, which text lacks.
+                            if opt == StitchKindChoice::Guide
+                                && matches!(el.tag.as_str(), "text" | "studio-text")
+                            {
+                                continue;
+                            }
                             if ui
                                 .selectable_value(&mut mode_choice, opt, opt.label())
                                 .changed()
@@ -3649,6 +3659,13 @@ impl Designer1App {
                         }
                     }
                 }
+                StitchKindChoice::Guide => {
+                    ui.label(
+                        egui::RichText::new("Shown for placement, never sewn")
+                            .small()
+                            .weak(),
+                    );
+                }
                 StitchKindChoice::Ignore | StitchKindChoice::Auto => {
                     ui.label(
                         egui::RichText::new("Excluded from stitching")
@@ -4102,6 +4119,15 @@ impl Designer1App {
                 thread_indices: &self.canvas_thread_indices,
                 stitch_steps: &self.stitch_steps,
                 svg_elements,
+                guides: self
+                    .svg_report
+                    .as_ref()
+                    .filter(|_| self.path_view.show_guides)
+                    .map_or(&[], |r| &r.guides),
+                has_guides: self
+                    .svg_report
+                    .as_ref()
+                    .is_some_and(|r| !r.guides.is_empty()),
                 selected_svg_element: self.selected_svg_element.as_deref(),
                 hovered_svg_element: self.hovered_svg_element.as_deref(),
                 routing_report: self
@@ -5122,6 +5148,12 @@ impl Designer1App {
                         .hoop_preset
                         .dimensions_mm()
                         .map(|(w, h)| (w as f64, h as f64)),
+                    guides: self
+                        .svg_report
+                        .as_ref()
+                        .filter(|_| self.path_view.show_guides)
+                        .map(|r| r.guides.clone())
+                        .unwrap_or_default(),
                 },
             );
             match fs::write(&path, svg) {
@@ -6730,6 +6762,8 @@ fn temp_gotek_image_path(slot: u16) -> PathBuf {
 struct PathView {
     show_cm_grid: bool,
     show_jumps: bool,
+    /// Shared with the 3D view.
+    show_guides: bool,
     color_mode: CanvasColorMode,
     backdrop: CanvasBackdrop,
     hoop_preset: HoopPreset,
@@ -6742,6 +6776,7 @@ impl Default for PathView {
         Self {
             show_cm_grid: true,
             show_jumps: true,
+            show_guides: true,
             color_mode: CanvasColorMode::ThreadRgb,
             backdrop: CanvasBackdrop::LinenLight,
             hoop_preset: HoopPreset::Standard100,
@@ -6857,6 +6892,9 @@ struct CanvasViewParams<'a> {
     thread_indices: &'a [usize],
     stitch_steps: &'a [ShvStep],
     svg_elements: &'a [SvgElementSummary],
+    /// Empty while guides are switched off.
+    guides: &'a [Guide],
+    has_guides: bool,
     selected_svg_element: Option<&'a str>,
     hovered_svg_element: Option<&'a str>,
     routing_report: Option<&'a SvgCompileReport>,
@@ -6870,6 +6908,50 @@ struct CanvasAction {
     set_speed: Option<PlaybackSpeed>,
     clicked_svg_element: Option<String>,
     route_target: Option<crate::svg::ElementOverride>,
+}
+
+/// Trace guide shapes over the stitches. Only convex shapes get their fill,
+/// because the painter cannot fill others correctly.
+fn draw_guides(painter: &egui::Painter, guides: &[Guide], map: impl Fn(f32, f32) -> Pos2) {
+    let color32 = |c: crate::color::Rgb| Color32::from_rgb(c.r, c.g, c.b);
+    for guide in guides {
+        let mut points: Vec<_> = guide.points.iter().map(|&[x, y]| map(x, y)).collect();
+        if guide.closed {
+            if let Some((rgb, opacity)) = guide.fill
+                && is_convex(&guide.points)
+            {
+                painter.add(egui::Shape::convex_polygon(
+                    points.clone(),
+                    color32(rgb).gamma_multiply(opacity),
+                    Stroke::NONE,
+                ));
+            }
+            points.extend(points.first().copied());
+        }
+        painter.extend(egui::Shape::dashed_line(
+            &points,
+            Stroke::new(1.5_f32, color32(guide.color)),
+            6.0,
+            3.0,
+        ));
+    }
+}
+
+fn is_convex(points: &[[f32; 2]]) -> bool {
+    let n = points.len();
+    let mut turns = [false; 2];
+    let mut winding = 0.0;
+    for i in 0..n {
+        let [a, b, c] = [0, 1, 2].map(|k| Pos2::from(points[(i + k) % n]));
+        let (u, v) = (b - a, c - b);
+        let cross = u.x * v.y - u.y * v.x;
+        // Ignore rounding on straight runs and at a repeated closing point.
+        if cross.abs() > 1e-3 * u.length() * v.length() {
+            turns[usize::from(cross > 0.0)] = true;
+        }
+        winding += cross.atan2(u.dot(v));
+    }
+    n >= 3 && turns[0] != turns[1] && winding.abs() < 1.5 * std::f32::consts::TAU
 }
 
 fn editable_route(el: &SvgElementSummary) -> bool {
@@ -7415,6 +7497,12 @@ fn draw_design_path(
         );
     }
 
+    draw_guides(&painter, params.guides, |x, y| {
+        Pos2::new(
+            center.x + (x - design_center_x) * scale,
+            center.y - (y - design_center_y) * scale,
+        )
+    });
     draw_route_handles(ui, response, params, action, map, |pos| {
         [
             (pos.x - center.x) / scale + design_center_x,
@@ -7490,6 +7578,14 @@ fn draw_canvas(
                         embroidery.controls(ui);
                     } else {
                         path.controls(ui, params, narrow);
+                    }
+                    if params.has_guides
+                        && ui
+                            .selectable_label(path.show_guides, "Guides")
+                            .on_hover_text("Show placement guides, which are never sewn (U)")
+                            .clicked()
+                    {
+                        path.show_guides = !path.show_guides;
                     }
                     ui.separator();
                     if ui
@@ -8075,6 +8171,22 @@ mod tests {
     }
 
     #[test]
+    fn only_convex_guides_are_filled() {
+        let ring = |step: f32, n: usize| -> Vec<[f32; 2]> {
+            (0..n).map(|i| Vec2::angled(i as f32 * step).into()).collect()
+        };
+        let tau = std::f32::consts::TAU;
+        let mut circle = ring(tau / 40.0, 40);
+        circle.push(circle[0]);
+        assert!(is_convex(&circle));
+        // Straight sides with an extra point, in the opposite direction.
+        assert!(is_convex(&[[0., 0.], [0., 5.], [0., 9.], [4., 9.], [4., 0.]]));
+        assert!(!is_convex(&[[0., 0.], [4., 0.], [1., 1.], [0., 4.]]));
+        // A pentagram always turns the same way but overlaps itself.
+        assert!(!is_convex(&ring(tau * 0.4, 5)));
+    }
+
+    #[test]
     fn preview_shortcuts_preserve_path_view_and_playback() {
         let mut app = Designer1App::default();
         app.rebuild_from_design(sample_design("Preview", 50))
@@ -8110,6 +8222,9 @@ mod tests {
         key(&mut app, Key::J);
         assert!(app.embroidery.enabled);
         assert_eq!(app.path_view.show_jumps, path_jumps);
+        key(&mut app, Key::U);
+        assert!(app.embroidery.enabled);
+        assert!(!app.path_view.show_guides);
         key(&mut app, Key::H);
         assert!(!app.embroidery.enabled);
         assert_eq!(app.path_view.color_mode, CanvasColorMode::Machine4Bpp);

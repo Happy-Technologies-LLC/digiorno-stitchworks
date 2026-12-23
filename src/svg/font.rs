@@ -104,13 +104,17 @@ pub(crate) fn generate_text_stitches(params: &TextStitchParams<'_>) -> Vec<Emitt
     for (line_idx, line) in lines.iter().enumerate() {
         let mut chars = line.chars().peekable();
         let mut glyphs = Vec::new();
+        let mut prev = None;
         while let Some(ch) = chars.next() {
             glyphs.push(match params.font {
-                EmbroideryFontId::NightCourtScript => script::glyph(ch, chars.peek().copied(), gap),
+                EmbroideryFontId::NightCourtScript => {
+                    script::glyph(prev, ch, chars.peek().copied(), gap)
+                }
                 EmbroideryFontId::VikingSansSatin => build_satin_glyph(ch, false),
                 EmbroideryFontId::HeritageSerifSatin => build_satin_glyph(ch, true),
                 EmbroideryFontId::MicroRun | EmbroideryFontId::MicroBean => build_micro_glyph(ch),
             });
+            prev = Some(ch);
         }
         if glyphs.is_empty() {
             continue;

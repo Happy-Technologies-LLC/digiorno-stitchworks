@@ -208,6 +208,10 @@ impl Preview {
                 .corner_radius(8)
                 .paint_at(ui, rect);
         }
+        super::draw_guides(&ui.painter_at(rect), params.guides, |x, y| {
+            let v = egui::pos2(x, y) * 0.1 - focus;
+            rect.center() + vec2(v.dot(right), -v.dot(up) * cos) * (fit * self.camera.zoom)
+        });
         super::draw_route_handles(
             ui,
             response,

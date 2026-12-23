@@ -27,6 +27,8 @@ struct InheritedStyle {
     font_size_user: f64,
     text_anchor: TextAnchor,
     visible: bool,
+    /// Set by a `[guide]` label or `ignore_object` on the shape or any parent.
+    unsewn: Option<StitchKindChoice>,
 }
 
 impl Default for InheritedStyle {
@@ -44,6 +46,7 @@ impl Default for InheritedStyle {
             font_size_user: 16.0,
             text_anchor: TextAnchor::Start,
             visible: true,
+            unsewn: None,
         }
     }
 }
@@ -214,9 +217,16 @@ fn visit_node<'a, 'doc>(
         return;
     }
 
-    let style = apply_style_attributes(node, parent_style);
+    let mut style = apply_style_attributes(node, parent_style);
     if !style.visible {
         return;
+    }
+    if node_label(node).is_some_and(|l| l.to_ascii_lowercase().contains("[guide]")) {
+        style.unsewn = Some(StitchKindChoice::Guide);
+    } else if style.unsewn.is_none()
+        && inkstitch_attr(node, "ignore_object").and_then(parse_bool_attr) == Some(true)
+    {
+        style.unsewn = Some(StitchKindChoice::Ignore);
     }
 
     let local_transform = node
@@ -323,7 +333,8 @@ fn parse_geometry_element(
 
     let det_scale = affine.determinant().abs().sqrt().max(1e-6);
     let stroke_width_mm = style.stroke_width_user * det_scale;
-    let inline_defaults = parse_inkstitch_element_attrs(node, own_label.as_deref());
+    let mut inline_defaults = parse_inkstitch_element_attrs(node, own_label.as_deref());
+    inline_defaults.kind = style.unsewn.or(inline_defaults.kind);
 
     let visible_fill = style
         .fill
@@ -370,6 +381,7 @@ fn parse_geometry_element(
         detected_kind,
         subpaths_mm,
         closed_flags,
+        fill: visible_fill.map(|rgb| (rgb, style.fill_opacity * style.opacity)),
         fill_rule: style.fill_rule,
         stroke_width_mm,
         inline_defaults,
@@ -458,7 +470,15 @@ fn parse_text_element(
         .filter(|_| !style.fill_explicit_none)
         .or(style.stroke)
         .unwrap_or(Rgb::new(0, 0, 0));
-    let inline_defaults = parse_inkstitch_element_attrs(node, own_label.as_deref());
+    let mut inline_defaults = parse_inkstitch_element_attrs(node, own_label.as_deref());
+    if style.unsewn == Some(StitchKindChoice::Guide) {
+        ctx.warnings.push(format!(
+            "Guide text #{id} is not shown; convert it to a path first"
+        ));
+    }
+    if style.unsewn.is_some() {
+        inline_defaults.kind = Some(StitchKindChoice::Ignore);
+    }
     let detected_kind = match inline_defaults.kind {
         Some(StitchKindChoice::Ignore) => StitchKindChoice::Ignore,
         _ => StitchKindChoice::Lettering,
@@ -472,6 +492,7 @@ fn parse_text_element(
         detected_kind,
         subpaths_mm: Vec::new(),
         closed_flags: Vec::new(),
+        fill: None,
         fill_rule: style.fill_rule,
         stroke_width_mm: style.stroke_width_user * det_scale,
         inline_defaults,

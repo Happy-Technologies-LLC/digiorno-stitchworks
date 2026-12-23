@@ -8,7 +8,7 @@ use crate::shv::{
     ShvOptions, ShvReadbackReport, build_shv, design_from_shv, parse_generated_shv,
     validate_generated_shv,
 };
-use crate::svg::load_design_source_file;
+use crate::svg::{compile_svg_file, is_svg_path, load_design_source_file};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -111,6 +111,10 @@ struct PreviewSvgArgs {
     /// Render jump and trim travel moves in red dashed lines.
     #[arg(long)]
     show_jumps: bool,
+
+    /// Draw the SVG's placement guides, which are never sewn.
+    #[arg(long, conflicts_with = "sew_sheet")]
+    show_guides: bool,
 
     /// Frame the preview inside a Designer 1 hoop preset.
     #[arg(long, value_enum)]
@@ -328,6 +332,11 @@ fn preview_svg(args: PreviewSvgArgs) -> Result<()> {
                 height: args.height,
                 show_jumps: args.show_jumps,
                 hoop_mm: args.hoop.map(HoopArg::dimensions_mm),
+                guides: if args.show_guides && is_svg_path(&args.common.input) {
+                    compile_svg_file(&args.common.input, &args.common.load_options(), None)?.guides
+                } else {
+                    Default::default()
+                },
             },
         )
     };

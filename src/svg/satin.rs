@@ -907,6 +907,8 @@ enum EdgeState {
 
 /// Millimetres of hidden running stitch worth sewing to shorten a jump by 1 mm.
 const EXIT_GAP_WEIGHT: f64 = 3.0;
+/// Widest gap between satin columns that their thread still covers.
+const CONTACT_MM: f64 = 0.18;
 
 pub(crate) fn auto_route_satin_columns(
     columns: &[PreparedSatin],
@@ -988,6 +990,22 @@ pub(crate) fn auto_route_satin_columns(
         }
     }
 
+    // Columns that already meet, directly or through others, never need a
+    // shortcut across the open gap between them: that stitch would show.
+    let mut contact: Vec<usize> = (0..work_cols.len()).collect();
+    for a in 0..work_cols.len() {
+        for b in (a + 1)..work_cols.len() {
+            if work_cols[a]
+                .pairs
+                .iter()
+                .any(|p| work_cols[b].pairs.iter().any(|q| p.rung_dist(*q) <= CONTACT_MM))
+            {
+                let (ra, rb) = (uf_find(&mut contact, a), uf_find(&mut contact, b));
+                contact[rb] = ra;
+            }
+        }
+    }
+
     // Detect T-junctions and X-crossings to split satin columns at clean junction vertices.
     let mut segments: Vec<SatinSegment> = Vec::new();
     for (c_idx, col) in work_cols.iter().enumerate() {
@@ -1017,6 +1035,8 @@ pub(crate) fn auto_route_satin_columns(
                 }
                 if let Some((bd, bi)) = best
                     && bd <= 0.45
+                    && (bd <= CONTACT_MM
+                        || uf_find(&mut contact, c_idx) != uf_find(&mut contact, o_idx))
                     && bi >= 1
                     && bi + 1 < p_len
                     && arc_s[bi] >= 0.48
@@ -1914,6 +1934,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn connected_columns_are_not_bridged_across_an_open_gap() {
+        // Like a script r: the upstroke runs 0.4 mm beside the stem and the
+        // two only meet at the top.
+        let columns = [
+            make_bar_satin(0, Pt::new(-6.0, 0.0), Pt::new(-1.6, 3.0), 1.2),
+            make_bar_satin(1, Pt::new(-1.6, 3.0), Pt::new(-1.6, 10.0), 1.2),
+            make_bar_satin(2, Pt::new(-1.6, 10.0), Pt::new(0.0, 10.0), 1.2),
+            make_bar_satin(3, Pt::new(0.0, 10.0), Pt::new(0.0, 0.0), 1.2),
+        ];
+        let points: Vec<Pt> = auto_route_satin_columns(&columns, None, None, 2.0, true)
+            .iter()
+            .map(|m| match m.mv {
+                EmittedMove::Stitch(p) | EmittedMove::Jump(p) | EmittedMove::Trim(p) => p,
+            })
+            .collect();
+        let bridge = points.windows(2).find(|w| {
+            let (l, r) = if w[0].x < w[1].x { (w[0], w[1]) } else { (w[1], w[0]) };
+            l.x < -0.9 && r.x > -0.7 && l.y.max(r.y) < 8.5
+        });
+        assert!(bridge.is_none(), "{bridge:?}");
     }
 
     #[test]

@@ -1,8 +1,10 @@
 use crate::color::{Rgb, is_neutral_oklab, rgb_to_oklab};
 use crate::model::{Design, PreflightSeverity, StitchCommand, StitchPoint};
 use crate::shv::ShvReadbackReport;
+use crate::svg::Guide;
 use anyhow::{Result, bail};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 pub const DESIGNER1_PALETTE: [[u8; 3]; 16] = [
     [230, 190, 100],
@@ -328,6 +330,8 @@ pub struct SvgPreviewOptions {
     pub height: f64,
     pub show_jumps: bool,
     pub hoop_mm: Option<(f64, f64)>,
+    /// Placement guides to draw over the stitches.
+    pub guides: Arc<[Guide]>,
 }
 
 impl Default for SvgPreviewOptions {
@@ -337,6 +341,7 @@ impl Default for SvgPreviewOptions {
             height: 1000.0,
             show_jumps: false,
             hoop_mm: None,
+            guides: Arc::default(),
         }
     }
 }
@@ -347,8 +352,7 @@ pub fn design_path_svg(design: &Design, svg_width: f64, svg_height: f64) -> Stri
         &SvgPreviewOptions {
             width: svg_width,
             height: svg_height,
-            show_jumps: false,
-            hoop_mm: None,
+            ..Default::default()
         },
     )
 }
@@ -367,6 +371,7 @@ pub fn render_design_svg(design: &Design, options: &SvgPreviewOptions) -> String
         options.show_jumps,
         options.hoop_mm,
         false,
+        &options.guides,
     );
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" data-designer1-generated="preview" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
@@ -433,6 +438,7 @@ pub fn render_sew_out_sheet_svg(design: &Design, shv_report: Option<&ShvReadback
         true,
         hoop_mm,
         true,
+        &[],
     );
 
     let mut row_start_records = Vec::with_capacity(design.threads.len());
@@ -575,6 +581,7 @@ fn render_design_svg_layers(
     show_jumps: bool,
     hoop_mm: Option<(f64, f64)>,
     show_cm_grid: bool,
+    guides: &[Guide],
 ) -> String {
     let [left, right, bottom, top] = bounds;
     let (bx, by, bw, bh) = box_rect;
@@ -730,6 +737,30 @@ fn render_design_svg_layers(
         );
     }
 
+    if !guides.is_empty() {
+        let _ = writeln!(out, r#"  <g id="guides">"#);
+        for guide in guides {
+            let mut d = String::new();
+            for (i, &[x, y]) in guide.points.iter().enumerate() {
+                let sx = (f64::from(x) - f64::from(left)) * scale + offset_x;
+                let sy = (f64::from(top) - f64::from(y)) * scale + offset_y;
+                let _ = write!(d, "{} {sx:.2} {sy:.2} ", if i == 0 { 'M' } else { 'L' });
+            }
+            if guide.closed {
+                d.push('Z');
+            }
+            let (fill, opacity) = guide
+                .fill
+                .map_or(("none".to_owned(), 0.0), |(rgb, a)| (rgb.to_hex(), a));
+            let _ = writeln!(
+                out,
+                r#"    <path d="{d}" fill="{fill}" fill-opacity="{opacity}" stroke="{}" stroke-width="1.5" stroke-dasharray="6 3"/>"#,
+                guide.color.to_hex()
+            );
+        }
+        let _ = writeln!(out, "  </g>");
+    }
+
     out
 }
 
@@ -875,6 +906,13 @@ mod tests {
                 height: 800.0,
                 show_jumps: true,
                 hoop_mm: Some((100.0, 100.0)),
+                guides: [Guide {
+                    points: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 50.0]],
+                    closed: true,
+                    color: Rgb::new(0, 128, 0),
+                    fill: Some((Rgb::new(200, 0, 0), 0.25)),
+                }]
+                .into(),
             },
         );
         assert!(svg.contains(r#"<g id="stop-1">"#));
@@ -884,6 +922,7 @@ mod tests {
         assert!(svg.contains(r##"stroke="#f20000""##));
         assert!(svg.contains(r##"stroke="#dc2626""##));
         assert!(svg.contains(r##"stroke="#10b981""##));
+        assert!(svg.contains(r##"fill="#c80000" fill-opacity="0.25" stroke="#008000""##));
 
         let shv = build_shv(&design, &ShvOptions::default()).unwrap();
         let report = parse_generated_shv(&shv).unwrap();

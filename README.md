@@ -38,6 +38,7 @@ Designer 1 reads the font selection when it compiles the SVG. Other SVG viewers 
 
 - Mark the outgoing column with `data-join="exit"`. Its final curves follow the spacing of the next lowercase letter.
 - Mark a separate, optional lead-in with `data-join="entry"`. It only appears after a marked exit. In “stars” the initial s starts with its body and the final s joins the r. Spaces, punctuation and line breaks interrupt the connection.
+- Mark an upstroke that belongs to the letter with `data-join="start"`, as on r, x and z. After a marked exit it becomes one continuous column with the previous letter's tail. At the start of a word it is sewn as drawn.
 
 For a generated join, end each exit rail and start each entry rail with at least two cubic Bézier segments. Place the last exit rung and first entry rung at the respective interior nodes. Designer 1 replaces the last exit segment and first entry segment with one smooth curve per rail, using the adjacent handles for direction and the rail positions for width. The joined column sews as part of the outgoing letter. Unmarked strokes such as the dot on i stay separate.
 
@@ -217,7 +218,17 @@ cargo run --bin designer1-gui [PATH]
 
 The GUI is intended as both a working frontend and an inspection surface. It supports opening Ink/Stitch `.json` files, Designer 1 `.shv` files, or 3×2 disk folders (via file picker, startup argument, or drag-and-drop), automatic disk-folder change notifications/auto-reload, dark and light studio themes, preflight diagnostics, 29-color manual SHV palette overrides per stop, operator sew-out sheet SVG export, and direct Gotek slot browsing with in-canvas `.SHV` design preview and extraction.
 
-Canvas shortcuts: `Space` (play/pause stitch order), `←`/`→` and `Shift+←`/`→` (step 1 or 10 stitches), `[`/`]` (previous/next color stop), `H` (cycle RGB / 4bpp / Stitch-Length Heatmap), `G` (1 cm grid), `J` (jumps), `F` (fit/reset view), `1–6` (select slot in the current menu), and `F5` / `Ctrl+R` (rebuild folder). Gotek uploads can either replace the complete slot or replace one selected `MENU_0X` directory while preserving the other menus and root files.
+Canvas shortcuts: `Space` (play/pause stitch order), `←`/`→` and `Shift+←`/`→` (step 1 or 10 stitches), `[`/`]` (previous/next color stop), `H` (cycle RGB / 4bpp / Stitch-Length Heatmap), `G` (1 cm grid), `J` (jumps), `U` (placement guides), `F` (fit/reset view), `1–6` (select slot in the current menu), and `F5` / `Ctrl+R` (rebuild folder). Gotek uploads can either replace the complete slot or replace one selected `MENU_0X` directory while preserving the other menus and root files.
+
+### Placement guides
+
+Guides are shapes you can see but never sew, such as a rivet, strap or cutting line. To make one, add `[guide]` to the Inkscape label of a shape, group or layer, or choose **Guide** as its Stitch Mode in the Stitcher tab. Everything inside a labeled group or layer becomes a guide.
+
+- Guides appear in the 2D and 3D views. Toggle them with **Guides** or `U`.
+- They use the SVG's stroke and fill colors. Fills are at most half opaque, and the canvas fills only convex shapes.
+- They do not affect stitches, colors, centering, the hoop check or machine files.
+- `preview-svg --show-guides` includes them in the preview.
+- Ink/Stitch does not know the label. Also set `inkstitch:ignore_object="True"` on the shape, group or layer so it skips them. Designer 1 skips objects marked only with that attribute, without showing them.
 
 ### 3D embroidery preview
 
