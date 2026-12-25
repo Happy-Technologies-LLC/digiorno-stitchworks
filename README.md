@@ -10,15 +10,14 @@ This project focuses on practical interoperability with real Designer 1 hardware
 
 ## Features
 
-- Convert Ink/Stitch JSON into Designer 1 `SHV` files.
-- Validate generated `SHV` files by decoding the emitted stitch stream.
-- Export a Designer 1 disk layout with `MENU_SEL.PHV`, `MENU_0X.MHV`, and `DES0X_XX.SHV`: up to 24 designs, filling Menus 1–4 six at a time.
-- Build and inspect 1.44MB FAT12 floppy images for Designer 1 media.
-- Manage Gotek workspaces, slot images, device writes, and verification.
-- Replace a complete Gotek slot or update only Menu 1–4 while preserving the other menus.
-- Preview designs and machine-style graphics in an `egui` desktop app (Designer 1 Studio) with dark/light themes, zoom-aware stitch depth, stitch-length heatmap, preflight diagnostics, 29-color SHV palette remapping, color-stop scrubbing, operator sew-out sheet export, and live folder change detection.
-- Export multi-color vector previews and print-friendly SVG operator sew-out sheets from either JSON or `SHV` inputs.
-- Browse, preview in-canvas, save, or extract files directly from individual Gotek floppy slots.
+- Load and convert `.svg` (built-in digitizer), Ink/Stitch `.json`, Husqvarna/Viking `.shv` & `.vp3`, Brother `.pes`, Tajima `.dst`, Janome `.jef`, and Melco/Bernina `.exp` (with `.edr`/`.inf` color sidecars) — and export to `.SHV`, `.DST`, `.PES`, or Ink/Stitch `.json`.
+- Validate generated `SHV` files by decoding the emitted stitch stream, with spatial needle-density analysis (`stitches/mm²`), hoop rotation suggestions, and strict preflight CI checks (`--strict`).
+- Non-destructive geometry transforms and stitch prep in both CLI and Studio: rotate, mirror, scale, offset, auto-basting box (Stop #1), duplicate SHV stop merging, micro-stitch cleanup, and long-stitch splitting.
+- Built-in SVG stitcher with `<style>` CSS parsing, dual fill+stroke border splitting, automatic tatami overlap knockout, nearest-neighbor + 2-opt sewing-order optimization, undo/redo, and interactive routing handles.
+- Curated commercial thread spool matching (Madeira Rayon, Isacord, Brother, Sulky Rayon, Robison-Anton) in Studio, CLI `inspect`, and printable operator sew-out sheets.
+- Export a Designer 1 disk layout (`MENU_SEL.PHV`, `MENU_0X.MHV`, `DES0X_XX.SHV`) up to 24 designs across Menus 1–4, plus optional one-shot 1.44MB FAT12 `.img` packing (`export-disk --output-img`).
+- Manage Gotek workspaces, slot images, device discovery (`list-devices`), verified writes (`--force`), and direct single-design or folder uploads from Studio.
+- Preview designs in **Designer 1 Studio** (`egui` + `wgpu`) with PBR 3D fabric/thread materials (Linen, Denim, Terry, Velvet, Canvas; Rayon, Polyester, Cotton, Metallic), headless/GUI high-res 3D PNG mockup export (`render-3d`), 2D spatial density & stitch-length heatmaps, clickable preflight locators, 29-color SHV palette remapping, and real 600 SPM stitch playback.
 
 ## Night Court Script
 
@@ -92,23 +91,43 @@ mise run install
 
 ## CLI Usage
 
-Convert Ink/Stitch JSON to `SHV`:
+Convert any supported embroidery file (`.svg`, `.json`, `.shv`, `.pes`, `.dst`, `.vp3`, `.jef`, `.exp`) to `SHV`, `DST`, `PES`, or Ink/Stitch `JSON`, with optional transforms, basting box, and cleanup:
 
 ```bash
-cargo run --bin designer1 -- convert design.json \
+cargo run --bin designer1 -- convert design.pes \
   --output DESIGN01.SHV \
-  --signature official \
+  --rotate 90 \
+  --basting-box 5 \
+  --merge-stops \
+  --filter-short 0.3 \
+  --split-long 7.0 \
+  --strict \
   --validation-report design-readback.json
+
+cargo run --bin designer1 -- convert design.svg --format dst --output design.dst
+cargo run --bin designer1 -- convert design.svg --format pes --output design.pes
 ```
 
-Inspect normalized design statistics, preflight checks, and `.SHV` readback metrics from either `.json` or `.shv`:
+Inspect normalized design statistics, spatial density hotspots, preflight checks, commercial spool matches, and `.SHV` readback metrics:
 
 ```bash
-cargo run --bin designer1 -- inspect design.json
+cargo run --bin designer1 -- inspect design.json --thread-brand isacord --strict
 cargo run --bin designer1 -- inspect DESIGN01.SHV
 ```
 
-Write a multi-color SVG path preview (with optional jump/hoop overlays) or an operator sew-out sheet from either `.json` or `.shv`:
+Render a photorealistic 3D PNG mockup headlessly from the CLI:
+
+```bash
+cargo run --bin designer1 -- render-3d design.svg \
+  --output mockup.png \
+  --fabric denim \
+  --finish metallic \
+  --cloth "#1f2937" \
+  --tilt 28 \
+  --width 1600 --height 1200
+```
+
+Write a multi-color SVG path preview (with optional jump/hoop/guide overlays) or an operator sew-out sheet:
 
 ```bash
 cargo run --bin designer1 -- preview-svg design.json \
@@ -118,7 +137,8 @@ cargo run --bin designer1 -- preview-svg design.json \
 
 cargo run --bin designer1 -- preview-svg DESIGN01.SHV \
   --output sew-out-sheet.svg \
-  --sew-sheet
+  --sew-sheet \
+  --thread-brand madeira
 ```
 
 Validate a generated `SHV` file:
@@ -127,12 +147,13 @@ Validate a generated `SHV` file:
 cargo run --bin designer1 -- validate-shv DESIGN01.SHV
 ```
 
-Export a disk folder from the SVG/JSON designs in a directory:
+Export a disk folder (and optionally pack a ready-to-write 1.44MB FAT12 `.img` in one step):
 
 ```bash
 cargo run --bin designer1 -- export-disk ./disk-project \
   --disk-title "My Disk" \
-  --menu-label "Menu 1"
+  --menu-label "Menu 1" \
+  --output-img ./disk-project.img
 ```
 
 The disk export reads up to 24 SVG/JSON files from the root folder in filename order. The first six go to Menu 1, the next six to Menu 2, and so on. It writes Designer 1 menu assets alongside generated design files:
@@ -218,7 +239,7 @@ cargo run --bin designer1-gui [PATH]
 
 The GUI is intended as both a working frontend and an inspection surface. It supports opening Ink/Stitch `.json` files, Designer 1 `.shv` files, or 3×2 disk folders (via file picker, startup argument, or drag-and-drop), automatic disk-folder change notifications/auto-reload, dark and light studio themes, preflight diagnostics, 29-color manual SHV palette overrides per stop, operator sew-out sheet SVG export, and direct Gotek slot browsing with in-canvas `.SHV` design preview and extraction.
 
-Canvas shortcuts: `Space` (play/pause stitch order), `←`/`→` and `Shift+←`/`→` (step 1 or 10 stitches), `[`/`]` (previous/next color stop), `H` (cycle RGB / 4bpp / Stitch-Length Heatmap), `G` (1 cm grid), `J` (jumps), `U` (placement guides), `F` (fit/reset view), `1–6` (select slot in the current menu), and `F5` / `Ctrl+R` (rebuild folder). Gotek uploads can either replace the complete slot or replace one selected `MENU_0X` directory while preserving the other menus and root files.
+Canvas shortcuts: `Space` (play/pause stitch order), `Home`/`End` (stitch 0 / final stitch), `←`/`→` and `Shift+←`/`→` (step 1 or 10 stitches), `[`/`]` (previous/next color stop), `V` (2D / 3D), `H` (cycle RGB / 4bpp / Length / Density heatmap), `G` (1 cm grid), `J` (jumps), `U` (placement guides), `F` / `+` / `-` (fit / zoom), `Ctrl+Z` / `Ctrl+Shift+Z` (Stitcher undo/redo), `Esc` (clear solo/selection), `?` (shortcuts help), `1–6` (select slot in the current menu), and `F5` / `Ctrl+R` (reload). Gotek uploads work for both multi-design disk folders (Whole slot or Menu 1–4) and single open designs.
 
 ### Placement guides
 
@@ -237,8 +258,8 @@ Open a design and click **3D** in the canvas toolbar, or press `V` to switch bet
 - Drag horizontally to rotate and vertically to tilt up to 72° from overhead. The camera stays above the fabric.
 - **Jumps** (`J`) lays down the loose thread carried between parts of a color stop, before trimming. Stitches sewn later cover it, so you can see which jumps would be trapped.
 - Scroll to zoom toward the pointer. Right-drag or Shift-drag to pan. **Fit** (`F`) returns to a centered overhead view.
-- Click the **Cloth** swatch to choose a fabric color. The app remembers it across sessions.
-- Open **View** to adjust the camera angles, light direction and thread width.
+- Click the **Cloth** swatch to choose a fabric color and switch between procedural normal-mapped fabrics (**Linen**, **Denim**, **Terry**, **Velvet**, **Canvas**) and thread finishes (**Rayon**, **Polyester**, **Cotton**, **Metallic**). The app remembers your choices across sessions.
+- Open **View** to adjust the camera angles, light direction, thread width, and 3D hoop frame overlay, or export a 1600×1200 PNG via **Export → Export 3D Studio Render (.png)…**.
 
 The preview uses the decoded stitch order, original thread colors and any manual SHV color overrides. It estimates thread height at crossings. Fabric stretch, tension and puckering can change the physical result. Preview controls leave the machine files unchanged.
 

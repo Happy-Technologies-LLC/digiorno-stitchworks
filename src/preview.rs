@@ -83,9 +83,7 @@ pub fn render_preview_4bpp(design: &Design, width: u8, height: u8) -> Result<Vec
         match &p.command {
             StitchCommand::End => break,
             StitchCommand::Jump | StitchCommand::Trim => {
-                let pt = to_pixel(p);
-                set_pixel(&mut pixels, width, height, pt.0, pt.1, color_index);
-                prev = Some(pt);
+                prev = None;
             }
             StitchCommand::Stitch => {
                 let pt = to_pixel(p);
@@ -133,11 +131,18 @@ pub fn render_preview_4bpp(design: &Design, width: u8, height: u8) -> Result<Vec
 }
 
 pub fn render_preview_4bpp_auto(design: &Design) -> Result<(u8, u8, Vec<u8>)> {
-    let drawable: Vec<&StitchPoint> = design
+    let mut drawable: Vec<&StitchPoint> = design
         .points
         .iter()
-        .filter(|p| p.command.is_positioning_move())
+        .filter(|p| p.command.is_drawn_stitch())
         .collect();
+    if drawable.is_empty() {
+        drawable = design
+            .points
+            .iter()
+            .filter(|p| p.command.is_positioning_move())
+            .collect();
+    }
 
     let (min_x, max_x, min_y, max_y) = if drawable.is_empty() {
         (0, 0, 0, 0)
@@ -152,14 +157,16 @@ pub fn render_preview_4bpp_auto(design: &Design) -> Result<(u8, u8, Vec<u8>)> {
 
     let span_x = (max_x - min_x).max(0);
     let span_y = (max_y - min_y).max(0);
-    let width_px = (span_x + SHV_PREVIEW_UNITS_PER_PIXEL - 1) / SHV_PREVIEW_UNITS_PER_PIXEL + 1;
-    let height_px = (span_y + SHV_PREVIEW_UNITS_PER_PIXEL - 1) / SHV_PREVIEW_UNITS_PER_PIXEL + 1;
-    let width = width_px.clamp(1, u8::MAX as i32) as usize;
-    let height = height_px.clamp(1, u8::MAX as i32) as usize;
+    // Keep 1 mm/px up to 254 mm; scale proportionally above 254 mm (e.g. Mega Hoop) so nothing squashes.
+    let max_span = span_x.max(span_y) as f64;
+    let units_per_pixel = (SHV_PREVIEW_UNITS_PER_PIXEL as f64).max(max_span / 254.0);
+    let width = ((span_x as f64 / units_per_pixel).ceil() as usize + 1).clamp(1, u8::MAX as usize);
+    let height =
+        ((span_y as f64 / units_per_pixel).ceil() as usize + 1).clamp(1, u8::MAX as usize);
 
     let to_pixel = |p: &StitchPoint| -> (i32, i32) {
-        let px = (p.x - min_x) / SHV_PREVIEW_UNITS_PER_PIXEL;
-        let py = (max_y - p.y) / SHV_PREVIEW_UNITS_PER_PIXEL;
+        let px = ((p.x - min_x) as f64 / units_per_pixel).floor() as i32;
+        let py = ((max_y - p.y) as f64 / units_per_pixel).floor() as i32;
         (
             px.clamp(0, width as i32 - 1),
             py.clamp(0, height as i32 - 1),
@@ -174,9 +181,7 @@ pub fn render_preview_4bpp_auto(design: &Design) -> Result<(u8, u8, Vec<u8>)> {
         match &p.command {
             StitchCommand::End => break,
             StitchCommand::Jump | StitchCommand::Trim => {
-                let pt = to_pixel(p);
-                set_pixel(&mut pixels, width, height, pt.0, pt.1, color_index);
-                prev = Some(pt);
+                prev = None;
             }
             StitchCommand::Stitch => {
                 let pt = to_pixel(p);
@@ -382,13 +387,26 @@ pub fn render_design_svg(design: &Design, options: &SvgPreviewOptions) -> String
 }
 
 pub fn render_sew_out_sheet_svg(design: &Design, shv_report: Option<&ShvReadbackReport>) -> String {
+    render_sew_out_sheet_svg_with_brand(design, shv_report, crate::threads::ThreadBrand::None)
+}
+
+pub fn render_sew_out_sheet_svg_with_brand(
+    design: &Design,
+    shv_report: Option<&ShvReadbackReport>,
+    thread_brand: crate::threads::ThreadBrand,
+) -> String {
     let stats = design.stats();
     let metrics = design.stitch_metrics();
     let preflight = design.preflight();
 
     let sheet_w = 960.0_f64;
     let stop_count = design.threads.len().max(1);
-    let sheet_h = 640.0 + stop_count as f64 * 34.0;
+    let preflight_notes_h = if preflight.issues.is_empty() {
+        0.0
+    } else {
+        38.0 + preflight.issues.len() as f64 * 20.0 + 14.0
+    };
+    let sheet_h = 640.0 + stop_count as f64 * 34.0 + preflight_notes_h;
 
     let hoop_mm = match preflight.recommended_hoop.as_deref() {
         Some("100x100") => Some((100.0, 100.0)),
@@ -479,6 +497,11 @@ pub fn render_sew_out_sheet_svg(design: &Design, shv_report: Option<&ShvReadback
             }
         } else if let Some(cat) = thread.catalog_number.as_deref() {
             src_label.push_str(&format!(" ({cat})"));
+        } else if let Some(matched) = crate::threads::match_thread(src_rgb, thread_brand) {
+            src_label = format!("{} · {} ({})", matched.short_code(), matched.name, src_label);
+        }
+        if src_label.chars().count() > 34 {
+            src_label = format!("{}…", src_label.chars().take(33).collect::<String>());
         }
         let stop = metrics.stops.get(idx);
         let stop_stitches = stop.map_or(0, |s| s.stitches);
@@ -513,6 +536,32 @@ pub fn render_sew_out_sheet_svg(design: &Design, shv_report: Option<&ShvReadback
         );
     }
 
+    let mut notes_svg = String::new();
+    if !preflight.issues.is_empty() {
+        let notes_y = table_y + 34.0 + stop_count as f64 * 34.0 + 18.0;
+        let box_h = 34.0 + preflight.issues.len() as f64 * 20.0;
+        let _ = writeln!(
+            notes_svg,
+            r##"  <rect x="24" y="{notes_y:.1}" width="912" height="{box_h:.1}" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1"/>
+  <text x="40" y="{title_y:.1}" font-family="system-ui, sans-serif" font-size="11.5" font-weight="700" fill="#92400e">PREFLIGHT NOTES</text>"##,
+            title_y = notes_y + 20.0,
+        );
+        for (i, issue) in preflight.issues.iter().enumerate() {
+            let iy = notes_y + 40.0 + i as f64 * 20.0;
+            let (tag, col) = match issue.severity {
+                PreflightSeverity::Error => ("ERROR", "#b91c1c"),
+                PreflightSeverity::Warning => ("WARN", "#b45309"),
+                PreflightSeverity::Info => ("INFO", "#1d4ed8"),
+            };
+            let _ = writeln!(
+                notes_svg,
+                r##"  <text x="40" y="{iy:.1}" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="{col}">[{tag}]</text>
+  <text x="100" y="{iy:.1}" font-family="system-ui, sans-serif" font-size="11.5" fill="#1e293b">{msg}</text>"##,
+                msg = xml_escape(&issue.message),
+            );
+        }
+    }
+
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" data-designer1-generated="preview" width="{sheet_w}" height="{sheet_h}" viewBox="0 0 {sheet_w} {sheet_h}">
   <defs>
@@ -525,7 +574,7 @@ pub fn render_sew_out_sheet_svg(design: &Design, shv_report: Option<&ShvReadback
   <text x="42" y="50" font-family="system-ui, sans-serif" font-size="20" font-weight="700" fill="#0f172a">{design_name}</text>
   <rect x="780" y="32" width="138" height="26" rx="13" fill="{pill_bg}" stroke="{pill_fg}" stroke-width="1"/>
   <text x="849" y="49" font-family="system-ui, sans-serif" font-size="11" font-weight="700" fill="{pill_fg}" text-anchor="middle">{pill_text}</text>
-  <text x="42" y="78" font-family="ui-monospace, monospace" font-size="12.5" fill="#334155">Size: {w_mm:.1} × {h_mm:.1} mm   ·   Recommended Hoop: {hoop_label}   ·   Stitches: {stitches}   ·   SHV Records: {record_text}</text>
+  <text x="42" y="78" font-family="ui-monospace, monospace" font-size="12.5" fill="#334155">Size: {w_mm:.1} × {h_mm:.1} mm   ·   Hoop: {hoop_label}   ·   Stitches: {stitches}   ·   SHV Records: {record_text}   ·   Peak: {peak_d}/mm²</text>
   <text x="42" y="102" font-family="ui-monospace, monospace" font-size="12.5" fill="#334155">Color Changes: {changes}   ·   Est. Time: ~{est_time}   ·   Top: {top_m:.1} m ({total_top_yd:.1} yd)   ·   Bobbin: {bob_m:.1} m ({total_bob_yd:.1} yd)</text>
   <rect x="{px:.1}" y="{py:.1}" width="{pw:.1}" height="{ph:.1}" rx="8" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
   <g clip-path="url(#preview_clip)">
@@ -537,7 +586,7 @@ pub fn render_sew_out_sheet_svg(design: &Design, shv_report: Option<&ShvReadback
   <text x="652" y="{th:.1}" font-family="system-ui, sans-serif" font-size="11.5" font-weight="700" fill="#475569" text-anchor="end">STITCHES</text>
   <text x="808" y="{th:.1}" font-family="system-ui, sans-serif" font-size="11.5" font-weight="700" fill="#475569" text-anchor="end">THREAD / TIME</text>
   <text x="920" y="{th:.1}" font-family="system-ui, sans-serif" font-size="11.5" font-weight="700" fill="#475569" text-anchor="end">START REC</text>
-{rows_svg}</svg>
+{rows_svg}{notes_svg}</svg>
 "##,
         px = preview_box.0,
         py = preview_box.1,
@@ -548,6 +597,7 @@ pub fn render_sew_out_sheet_svg(design: &Design, shv_report: Option<&ShvReadback
         h_mm = stats.height as f64 * 0.1,
         hoop_label = xml_escape(hoop_label),
         stitches = stats.stitches,
+        peak_d = preflight.peak_density_per_mm2,
         changes = metrics.color_changes,
         est_time = format_svg_duration(metrics.total_seconds),
         top_m = metrics.top_thread_m,

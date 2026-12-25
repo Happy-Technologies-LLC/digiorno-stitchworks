@@ -210,50 +210,74 @@ pub fn create_designer_disk_image(
     if paths.is_empty() {
         bail!("no disk files were provided; generate disk files first");
     }
-    let mut entries = Vec::new();
-    let mut candidates = Vec::new();
-    let mut seen = HashSet::new();
+    let mut dirs = BTreeSet::new();
+    let mut files = BTreeMap::<String, PathBuf>::new();
     for path in paths {
         let rel = path
             .strip_prefix(root)
             .with_context(|| format!("{} is not under {}", path.display(), root.display()))?;
-        let mut current = rel.parent();
-        let mut ancestors = Vec::new();
-        while let Some(parent) = current {
-            if !parent.as_os_str().is_empty() {
-                ancestors.push(root.join(parent));
-            }
-            current = parent.parent();
-        }
-        ancestors.reverse();
-        for ancestor in ancestors {
-            if seen.insert(ancestor.clone()) {
-                candidates.push(ancestor);
-            }
-        }
-        if seen.insert(path.clone()) {
-            candidates.push(path.clone());
-        }
-    }
-    candidates.sort_by_key(|path| path.to_string_lossy().to_ascii_lowercase());
-    let mut roots = Vec::new();
-    'outer: for candidate in candidates {
-        for existing in &roots {
-            if candidate.starts_with(existing) {
-                continue 'outer;
-            }
-        }
-        roots.push(candidate);
-    }
-    for entry in roots {
-        let rel = entry
-            .strip_prefix(root)
-            .with_context(|| format!("{} is not under {}", entry.display(), root.display()))?;
         let base = rel.file_name().and_then(OsStr::to_str).unwrap_or("");
         if base.starts_with('.') || rel.as_os_str().is_empty() {
             continue;
         }
-        collect_image_entries(root, &entry, &mut entries)?;
+        let mut current = rel.parent();
+        while let Some(parent) = current {
+            if !parent.as_os_str().is_empty() {
+                dirs.insert(parent.to_path_buf());
+            }
+            current = parent.parent();
+        }
+        let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+        if meta.is_dir() {
+            let mut dir_entries = Vec::new();
+            collect_image_entries(root, path, &mut dir_entries)?;
+            for entry in dir_entries {
+                if entry.is_dir {
+                    let entry_rel = entry.source.strip_prefix(root).unwrap_or(&entry.source);
+                    dirs.insert(entry_rel.to_path_buf());
+                } else {
+                    files.insert(entry.image_path, entry.source);
+                }
+            }
+        } else if meta.is_file() {
+            let image_path = path_to_image_path(rel)?;
+            files.insert(image_path, path.clone());
+        }
+    }
+    let mut entries = Vec::new();
+    let mut ordered_dirs: Vec<PathBuf> = dirs.into_iter().collect();
+    ordered_dirs.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| {
+                a.to_string_lossy()
+                    .to_ascii_uppercase()
+                    .cmp(&b.to_string_lossy().to_ascii_uppercase())
+            })
+    });
+    for rel_dir in ordered_dirs {
+        let full = root.join(&rel_dir);
+        let timestamp = fs::metadata(&full)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        entries.push(ImageEntry {
+            image_path: path_to_image_path(&rel_dir)?,
+            source: full,
+            is_dir: true,
+            timestamp: FatTimestamp::from_system_time(timestamp),
+        });
+    }
+    for (image_path, full) in files {
+        let timestamp = fs::metadata(&full)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        entries.push(ImageEntry {
+            image_path,
+            source: full,
+            is_dir: false,
+            timestamp: FatTimestamp::from_system_time(timestamp),
+        });
     }
     let image = build_fat12_image(&entries, label)?;
     if let Some(parent) = output.parent() {
@@ -283,6 +307,15 @@ pub fn write_workspace_slots(
     options: &GotekOptions,
     selected: &[u16],
 ) -> Result<Vec<SlotIoReport>> {
+    write_workspace_slots_with_options(device, options, selected, false)
+}
+
+pub fn write_workspace_slots_with_options(
+    device: &Path,
+    options: &GotekOptions,
+    selected: &[u16],
+    force: bool,
+) -> Result<Vec<SlotIoReport>> {
     let mut reports = Vec::new();
     let ignore = IgnoreRules::load(&options.root)?;
     let selected: HashSet<u16> = selected.iter().copied().collect();
@@ -296,7 +329,7 @@ pub fn write_workspace_slots(
         };
         let image_hash = sha256_file(&image)?;
         let written_hash_file = slot_dir.join(WRITTEN_HASH);
-        if read_trimmed(&written_hash_file).as_deref() == Some(image_hash.as_str()) {
+        if !force && read_trimmed(&written_hash_file).as_deref() == Some(image_hash.as_str()) {
             reports.push(SlotIoReport {
                 slot,
                 image,
@@ -383,6 +416,8 @@ pub fn write_slot(device: &Path, slot: u16, image: &Path) -> Result<SlotIoReport
     // FlashFloppy's Gotek image collection leaves a 96 KiB zero-filled pad after each 1.44MB slot.
     file.write_all(&vec![0u8; SLOT_PADDING])?;
     file.flush()?;
+    file.sync_all()
+        .with_context(|| format!("syncing {}", device.display()))?;
     Ok(SlotIoReport {
         slot,
         image: image.to_path_buf(),
@@ -630,6 +665,9 @@ pub fn create_updated_designer_menu_image(
         bail!("target menu update is missing {expected_mhv}");
     }
 
+    // Sync MENU_SEL.PHV hitbox enabled flags for Menus 1..=4 so newly populated menus are selectable.
+    sync_phv_menu_enabled_flags(&mut files);
+
     removed_files.sort_by_key(|path| path.to_ascii_uppercase());
     written_files.sort_by_key(|path| path.to_ascii_uppercase());
     let preserved_files = files.len().saturating_sub(written_files.len());
@@ -659,7 +697,11 @@ pub fn check_gotek_device(device: &Path) -> Result<GotekDeviceCheck> {
         .metadata()
         .with_context(|| format!("stat {}", device.display()))?;
     let is_regular_file = metadata.is_file();
-    let size_bytes = (metadata.len() > 0).then_some(metadata.len());
+    let size_bytes = if metadata.len() > 0 {
+        Some(metadata.len())
+    } else {
+        linux_block_device_size_bytes(&device)
+    };
     if is_regular_file && size_bytes.unwrap_or(0) < FLOPPY_SIZE as u64 {
         bail!(
             "{} is {} bytes, smaller than one 1.44MB Gotek slot",
@@ -719,6 +761,63 @@ pub fn discover_gotek_devices() -> Result<(Vec<GotekDeviceCandidate>, Option<Str
 }
 
 #[cfg(target_os = "linux")]
+fn linux_block_device_size_bytes(device: &Path) -> Option<u64> {
+    let dev_name = device.strip_prefix("/dev").ok()?.to_str()?;
+    if dev_name.contains('/') {
+        return None;
+    }
+    let sectors: u64 = fs::read_to_string(format!("/sys/block/{dev_name}/size"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    sectors.checked_mul(512).filter(|&bytes| bytes > 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_block_device_size_bytes(_device: &Path) -> Option<u64> {
+    None
+}
+
+fn sync_phv_menu_enabled_flags(files: &mut BTreeMap<String, Vec<u8>>) {
+    const PHV_HITBOX_OFFSET: usize = 0x04e4;
+    const PHV_HITBOX_LEN: usize = 21;
+    let phv_key = files
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("MENU_SEL.PHV"))
+        .cloned();
+    let Some(phv_key) = phv_key else {
+        return;
+    };
+    let mut populated = [false; 4];
+    for path in files.keys() {
+        let upper = path.to_ascii_uppercase();
+        for menu_idx in 1..=4usize {
+            let prefix = format!("MENU_{menu_idx:02}/");
+            if upper.starts_with(&prefix) && upper.ends_with(".SHV") {
+                populated[menu_idx - 1] = true;
+            }
+        }
+    }
+    if let Some(phv) = files.get_mut(&phv_key)
+        && phv.len() >= PHV_HITBOX_OFFSET + PHV_HITBOX_LEN
+    {
+        for (idx, has_designs) in populated.into_iter().enumerate() {
+            // Keep Menu 1 enabled if it was already enabled (matching known-good single-menu disk),
+            // and keep Menus 2..=4 synchronized with whether they contain `.SHV` files.
+            let flag_offset = PHV_HITBOX_OFFSET + (idx + 1) * 5;
+            if idx == 0 {
+                if has_designs {
+                    phv[flag_offset] = 0x01;
+                }
+            } else {
+                phv[flag_offset] = u8::from(has_designs);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn platform_gotek_device_candidates() -> Vec<GotekDeviceCandidate> {
     let mut candidates = Vec::new();
     let Ok(entries) = fs::read_dir("/sys/block") else {
@@ -726,16 +825,20 @@ fn platform_gotek_device_candidates() -> Vec<GotekDeviceCandidate> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("loop") || name.starts_with("ram") {
+        if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("dm-") {
+            continue;
+        }
+        let removable = fs::read_to_string(entry.path().join("removable"))
+            .ok()
+            .is_some_and(|value| value.trim() == "1");
+        // Never probe non-removable system drives (NVMe/SATA OS disks) during USB Gotek discovery.
+        if !removable {
             continue;
         }
         let path = PathBuf::from("/dev").join(&name);
         let Ok(check) = check_gotek_device(&path) else {
             continue;
         };
-        let removable = fs::read_to_string(entry.path().join("removable"))
-            .ok()
-            .is_some_and(|value| value.trim() == "1");
         let model = fs::read_to_string(entry.path().join("device/model"))
             .ok()
             .map(|value| value.trim().to_owned())
@@ -987,7 +1090,8 @@ fn build_fat12_image_from_memory(
 struct FatBuilder {
     image: Vec<u8>,
     next_cluster: u16,
-    dirs: BTreeMap<String, u16>,
+    /// Maps each directory path to its chain of allocated FAT clusters (`[first, ..., tail]`).
+    dirs: BTreeMap<String, Vec<u16>>,
 }
 
 impl FatBuilder {
@@ -1027,10 +1131,10 @@ impl FatBuilder {
         let cluster = self.alloc_chain(1)?;
         self.zero_cluster(cluster);
         let parent_cluster = parent
-            .and_then(|parent| self.dirs.get(parent).copied())
+            .and_then(|parent| self.dirs.get(parent).and_then(|c| c.first().copied()))
             .unwrap_or(0);
         self.init_dir_cluster(cluster, parent_cluster, timestamp);
-        self.dirs.insert(path.to_owned(), cluster);
+        self.dirs.insert(path.to_owned(), vec![cluster]);
         let mut entry = [0u8; 32];
         entry[0..11].copy_from_slice(&short_name_11(name)?);
         entry[11] = 0x10;
@@ -1041,13 +1145,18 @@ impl FatBuilder {
 
     fn add_file(&mut self, path: &str, data: &[u8], timestamp: FatTimestamp) -> Result<()> {
         let (parent, name) = split_image_path(path);
-        let clusters_needed = data.len().div_ceil(BYTES_PER_SECTOR).max(1);
-        let first_cluster = self.alloc_chain(clusters_needed)?;
-        for (idx, chunk) in data.chunks(BYTES_PER_SECTOR).enumerate() {
-            let cluster = first_cluster + idx as u16;
-            let offset = cluster_offset(cluster);
-            self.image[offset..offset + chunk.len()].copy_from_slice(chunk);
-        }
+        let first_cluster = if data.is_empty() {
+            0
+        } else {
+            let clusters_needed = data.len().div_ceil(BYTES_PER_SECTOR);
+            let first = self.alloc_chain(clusters_needed)?;
+            for (idx, chunk) in data.chunks(BYTES_PER_SECTOR).enumerate() {
+                let cluster = first + idx as u16;
+                let offset = cluster_offset(cluster);
+                self.image[offset..offset + chunk.len()].copy_from_slice(chunk);
+            }
+            first
+        };
         let mut entry = [0u8; 32];
         entry[0..11].copy_from_slice(&short_name_11(name)?);
         entry[11] = 0x20;
@@ -1110,26 +1219,41 @@ impl FatBuilder {
     }
 
     fn write_dir_entry(&mut self, parent: Option<&str>, entry: &[u8; 32]) -> Result<()> {
-        let (start, len) = if let Some(parent) = parent {
-            let cluster = self
+        if let Some(parent) = parent {
+            let clusters = self
                 .dirs
                 .get(parent)
-                .copied()
+                .cloned()
                 .with_context(|| format!("parent directory {parent:?} has not been created"))?;
-            (cluster_offset(cluster), BYTES_PER_SECTOR)
-        } else {
-            (
-                FIRST_ROOT_SECTOR * BYTES_PER_SECTOR,
-                ROOT_DIR_SECTORS * BYTES_PER_SECTOR,
-            )
-        };
-        for offset in (start..start + len).step_by(32) {
-            if self.image[offset] == 0x00 || self.image[offset] == 0xe5 {
-                self.image[offset..offset + 32].copy_from_slice(entry);
-                return Ok(());
+            for &cluster in &clusters {
+                let start = cluster_offset(cluster);
+                for offset in (start..start + BYTES_PER_SECTOR).step_by(32) {
+                    if self.image[offset] == 0x00 || self.image[offset] == 0xe5 {
+                        self.image[offset..offset + 32].copy_from_slice(entry);
+                        return Ok(());
+                    }
+                }
             }
+            // Subdirectory is full: allocate and chain an additional cluster.
+            let prev_tail = *clusters.last().expect("dir has at least one cluster");
+            let new_cluster = self.alloc_chain(1)?;
+            self.zero_cluster(new_cluster);
+            self.set_fat(prev_tail, new_cluster);
+            self.dirs.get_mut(parent).unwrap().push(new_cluster);
+            let start = cluster_offset(new_cluster);
+            self.image[start..start + 32].copy_from_slice(entry);
+            Ok(())
+        } else {
+            let start = FIRST_ROOT_SECTOR * BYTES_PER_SECTOR;
+            let len = ROOT_DIR_SECTORS * BYTES_PER_SECTOR;
+            for offset in (start..start + len).step_by(32) {
+                if self.image[offset] == 0x00 || self.image[offset] == 0xe5 {
+                    self.image[offset..offset + 32].copy_from_slice(entry);
+                    return Ok(());
+                }
+            }
+            bail!("root directory is full")
         }
-        bail!("directory is full")
     }
 }
 
@@ -2253,6 +2377,55 @@ mod tests {
             shv_bytes
         );
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fat12_subdirectory_chains_past_single_cluster_and_handles_empty_files() {
+        let mut files = BTreeMap::new();
+        for i in 1..=25 {
+            files.insert(format!("MENU_01/DES01_{i:02}.SHV"), vec![i as u8; 16]);
+        }
+        files.insert("MENU_01/EMPTY.TXT".to_owned(), Vec::new());
+        let image = build_fat12_image_from_memory(&files, Some("BIGMENU")).unwrap();
+        assert!(is_valid_fat12_1440(&image));
+        let records = read_all_file_records(&image);
+        assert_eq!(records.len(), 26);
+        assert_eq!(file_bytes(&image, "MENU_01/DES01_25.SHV"), Some(vec![25u8; 16]));
+        assert_eq!(file_bytes(&image, "MENU_01/EMPTY.TXT"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn targeted_menu_update_enables_phv_hitbox_for_newly_populated_menu() {
+        let dir = temp_dir("phv_hitbox_sync");
+        let mut phv = vec![0u8; 0x04fb + 10];
+        // Menu 1 enabled, Menus 2-4 disabled.
+        phv[0x04e4..0x04e4 + 21].copy_from_slice(&[
+            0x01, 0x1a, 0x78, 0x1d, 0x17, 0x01, 0x1a, 0x52, 0x1d, 0x17, 0x00, 0x1a, 0x2c, 0x1d,
+            0x17, 0x00, 0x1a, 0x06, 0x1d, 0x17, 0x00,
+        ]);
+        let mut files = BTreeMap::new();
+        files.insert("MENU_SEL.PHV".to_owned(), phv);
+        for m in 1..=4 {
+            files.insert(format!("MENU_{m:02}/MENU_{m:02}.MHV"), vec![0u8; 16]);
+        }
+        files.insert("MENU_01/DES01_01.SHV".to_owned(), test_shv_with_name("One"));
+        let orig = build_fat12_image_from_memory(&files, Some("DESIGNER1")).unwrap();
+        let bank = dir.join("bank.bin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&bank, &orig).unwrap();
+
+        let out = dir.join("updated.img");
+        let replacements = vec![
+            ("MENU_02/MENU_02.MHV".to_owned(), vec![1u8; 16]),
+            ("MENU_02/DES02_01.SHV".to_owned(), test_shv_with_name("Two")),
+        ];
+        create_updated_designer_menu_image(&bank, 0, 2, &replacements, &out).unwrap();
+        let updated = fs::read(&out).unwrap();
+        let updated_phv = file_bytes(&updated, "MENU_SEL.PHV").unwrap();
+        assert_eq!(updated_phv[0x04e4 + 5], 0x01); // Menu 1
+        assert_eq!(updated_phv[0x04e4 + 10], 0x01); // Menu 2 now enabled!
+        assert_eq!(updated_phv[0x04e4 + 15], 0x00); // Menu 3 still disabled
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -70,16 +70,20 @@ pub(crate) fn parse_svg(svg_xml: &str) -> Result<ParsedSvg> {
     }
 
     let (min_stitch_len_mm, collapse_len_mm, min_satin_stroke_width_mm) = parse_metadata(root);
+    let stylesheet = parse_svg_stylesheets(&doc);
 
     let mut ctx = ParseContext {
         id_map: &id_map,
+        stylesheet: &stylesheet,
         min_satin_stroke_width_mm: min_satin_stroke_width_mm.unwrap_or(1.2).max(0.8),
         elements: Vec::new(),
         warnings: Vec::new(),
         auto_id_counter: 0,
+        id_prefix_stack: Vec::new(),
+        used_ids: std::collections::HashSet::new(),
     };
 
-    let base_style = apply_style_attributes(root, &InheritedStyle::default());
+    let base_style = apply_style_attributes(root, &InheritedStyle::default(), ctx.stylesheet);
     for child in root.children().filter(|n| n.is_element()) {
         visit_node(&mut ctx, child, root_to_mm, &base_style, None, 0);
     }
@@ -94,23 +98,124 @@ pub(crate) fn parse_svg(svg_xml: &str) -> Result<ParsedSvg> {
     })
 }
 
+#[derive(Debug, Clone)]
+enum CssSelector {
+    Tag(String),
+    Class(String),
+    Id(String),
+}
+
+#[derive(Debug, Default)]
+struct CssStylesheet {
+    rules: Vec<(CssSelector, Vec<(String, String)>)>,
+}
+
+fn parse_svg_stylesheets(doc: &Document<'_>) -> CssStylesheet {
+    let mut rules = Vec::new();
+    for node in doc.descendants() {
+        if !node.is_element() || node.tag_name().name() != "style" {
+            continue;
+        }
+        let mut css = String::new();
+        for child in node.children() {
+            if let Some(t) = child.text() {
+                css.push_str(t);
+            }
+        }
+        let cleaned = strip_css_comments(&css);
+        let mut rest = cleaned.as_str();
+        while let Some(open) = rest.find('{') {
+            let selector_list = rest[..open].trim();
+            let after_open = &rest[open + 1..];
+            let Some(close) = after_open.find('}') else {
+                break;
+            };
+            let body = &after_open[..close];
+            let mut decls = Vec::new();
+            for decl in body.split(';') {
+                if let Some((k, v)) = decl.split_once(':') {
+                    let k = k.trim().to_ascii_lowercase();
+                    let v = v.trim().trim_end_matches("!important").trim().to_owned();
+                    if !k.is_empty() && !v.is_empty() {
+                        decls.push((k, v));
+                    }
+                }
+            }
+            if !decls.is_empty() {
+                for raw_sel in selector_list.split(',') {
+                    let sel = raw_sel.trim();
+                    if let Some(class) = sel.strip_prefix('.') {
+                        if !class.is_empty() && !class.contains([' ', '>', ':']) {
+                            rules.push((CssSelector::Class(class.to_owned()), decls.clone()));
+                        }
+                    } else if let Some(id) = sel.strip_prefix('#') {
+                        if !id.is_empty() && !id.contains([' ', '>', ':']) {
+                            rules.push((CssSelector::Id(id.to_owned()), decls.clone()));
+                        }
+                    } else if !sel.is_empty() && !sel.contains([' ', '>', ':', '.', '#']) {
+                        rules.push((CssSelector::Tag(sel.to_ascii_lowercase()), decls.clone()));
+                    }
+                }
+            }
+            rest = &after_open[close + 1..];
+        }
+    }
+    CssStylesheet { rules }
+}
+
+fn strip_css_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 2..].find("*/") {
+            rest = &rest[start + 2 + end + 2..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 struct ParseContext<'a, 'doc> {
     id_map: &'a HashMap<String, Node<'a, 'doc>>,
+    stylesheet: &'a CssStylesheet,
     min_satin_stroke_width_mm: f64,
     elements: Vec<ParsedElement>,
     warnings: Vec<String>,
     auto_id_counter: usize,
+    id_prefix_stack: Vec<String>,
+    used_ids: std::collections::HashSet<String>,
 }
 
 impl<'a, 'doc> ParseContext<'a, 'doc> {
     fn element_id(&mut self, node: Node<'_, '_>, tag: &str) -> String {
-        if let Some(id) = node.attribute("id")
+        let base = if let Some(id) = node.attribute("id")
             && !id.trim().is_empty()
         {
-            return id.trim().to_owned();
+            id.trim().to_owned()
+        } else {
+            self.auto_id_counter += 1;
+            format!("auto_{tag}_{}", self.auto_id_counter)
+        };
+        let candidate = if self.id_prefix_stack.is_empty() {
+            base
+        } else {
+            format!("{}__{base}", self.id_prefix_stack.join("__"))
+        };
+        if self.used_ids.insert(candidate.clone()) {
+            candidate
+        } else {
+            let mut n = 2usize;
+            loop {
+                let unique = format!("{candidate}_{n}");
+                if self.used_ids.insert(unique.clone()) {
+                    return unique;
+                }
+                n += 1;
+            }
         }
-        self.auto_id_counter += 1;
-        format!("auto_{tag}_{}", self.auto_id_counter)
     }
 }
 
@@ -217,7 +322,7 @@ fn visit_node<'a, 'doc>(
         return;
     }
 
-    let mut style = apply_style_attributes(node, parent_style);
+    let mut style = apply_style_attributes(node, parent_style, ctx.stylesheet);
     if !style.visible {
         return;
     }
@@ -273,6 +378,16 @@ fn visit_node<'a, 'doc>(
                     .unwrap_or(0.0);
                 let use_affine = cur_affine * Affine::translate((x, y));
                 let use_label = node_label(node);
+                let use_prefix = node
+                    .attribute("id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        ctx.auto_id_counter += 1;
+                        format!("use_{}", ctx.auto_id_counter)
+                    });
+                ctx.id_prefix_stack.push(use_prefix);
                 visit_node(
                     ctx,
                     target_node,
@@ -281,6 +396,7 @@ fn visit_node<'a, 'doc>(
                     use_label.as_deref().or(parent_group_label),
                     depth + 1,
                 );
+                ctx.id_prefix_stack.pop();
             }
         }
         "text" => {
@@ -289,24 +405,22 @@ fn visit_node<'a, 'doc>(
             }
         }
         "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
-            if let Some(elem) =
-                parse_geometry_element(ctx, node, tag, cur_affine, &style, parent_group_label)
-            {
-                ctx.elements.push(elem);
-            }
+            let elems =
+                parse_geometry_elements(ctx, node, tag, cur_affine, &style, parent_group_label);
+            ctx.elements.extend(elems);
         }
         _ => {}
     }
 }
 
-fn parse_geometry_element(
+fn parse_geometry_elements(
     ctx: &mut ParseContext<'_, '_>,
     node: Node<'_, '_>,
     tag: &str,
     affine: Affine,
     style: &InheritedStyle,
     parent_group_label: Option<&str>,
-) -> Option<ParsedElement> {
+) -> Vec<ParsedElement> {
     let id = ctx.element_id(node, tag);
     let own_label = node_label(node);
     let label = own_label.clone().or_else(|| parent_group_label.map(str::to_owned));
@@ -315,12 +429,12 @@ fn parse_geometry_element(
         Ok(Some(path)) => path,
         Ok(None) => {
             ctx.warnings.push(format!("Skipped empty <{tag}> #{id}"));
-            return None;
+            return Vec::new();
         }
         Err(reason) => {
             ctx.warnings
                 .push(format!("Skipped <{tag}> #{id}: {reason}"));
-            return None;
+            return Vec::new();
         }
     };
 
@@ -328,7 +442,7 @@ fn parse_geometry_element(
     let (subpaths_mm, closed_flags) = flatten_bezpath(&transformed, 0.04);
     if subpaths_mm.is_empty() {
         ctx.warnings.push(format!("Skipped empty <{tag}> #{id}"));
-        return None;
+        return Vec::new();
     }
 
     let det_scale = affine.determinant().abs().sqrt().max(1e-6);
@@ -341,13 +455,13 @@ fn parse_geometry_element(
         .filter(|_| !style.fill_explicit_none && style.fill_opacity * style.opacity > 0.01);
     let visible_stroke = style
         .stroke
-        .filter(|_| style.stroke_opacity * style.opacity > 0.01);
+        .filter(|_| style.stroke_opacity * style.opacity > 0.01 && stroke_width_mm > 1e-4);
 
     if visible_fill.is_none()
         && visible_stroke.is_none()
         && inline_defaults.kind.is_none()
     {
-        return None;
+        return Vec::new();
     }
 
     let enclosed_area_mm2: f64 = subpaths_mm
@@ -373,20 +487,59 @@ fn parse_geometry_element(
     }
     .unwrap_or(Rgb::new(0, 0, 0));
 
-    Some(ParsedElement {
-        id,
-        label,
+    let primary = ParsedElement {
+        id: id.clone(),
+        label: label.clone(),
         tag: tag.to_owned(),
         color,
         detected_kind,
-        subpaths_mm,
-        closed_flags,
+        subpaths_mm: subpaths_mm.clone(),
+        closed_flags: closed_flags.clone(),
         fill: visible_fill.map(|rgb| (rgb, style.fill_opacity * style.opacity)),
         fill_rule: style.fill_rule,
         stroke_width_mm,
-        inline_defaults,
+        inline_defaults: inline_defaults.clone(),
         text_block: None,
-    })
+    };
+
+    let mut out = vec![primary];
+
+    // If a shape has BOTH a visible fill (Tatami) and a visible stroke (and no explicit
+    // single-mode/unsewn override), emit a linked border element so strokes never silently vanish.
+    if detected_kind == StitchKindChoice::Tatami
+        && inline_defaults.kind.is_none()
+        && let Some(stroke_rgb) = visible_stroke
+    {
+        let stroke_kind = if style.stroke_dashed {
+            StitchKindChoice::Running
+        } else if stroke_width_mm >= ctx.min_satin_stroke_width_mm {
+            StitchKindChoice::SatinLine
+        } else {
+            StitchKindChoice::Running
+        };
+        let stroke_id = format!("{id}__stroke");
+        ctx.used_ids.insert(stroke_id.clone());
+        let stroke_label = Some(format!(
+            "{} (Border)",
+            label.as_deref().unwrap_or(id.as_str())
+        ));
+        out.push(ParsedElement {
+            id: stroke_id,
+            label: stroke_label,
+            tag: tag.to_owned(),
+            color: stroke_rgb,
+            detected_kind: stroke_kind,
+            subpaths_mm,
+            closed_flags,
+            fill: None,
+            fill_rule: style.fill_rule,
+            stroke_width_mm,
+            inline_defaults: ElementOverride::default(),
+            text_block: None,
+        });
+    }
+
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,7 +691,7 @@ fn collect_text_recursive(
                     || child.attribute("y").is_some()
                     || child
                         .attribute("dy")
-                        .and_then(parse_svg_length_user)
+                        .and_then(|s| parse_svg_length_user_or_em(s, 16.0))
                         .is_some_and(|dy| dy.abs() > 0.1));
             if breaks_line {
                 let finished = std::mem::take(current);
@@ -839,7 +992,11 @@ fn parse_inkstitch_element_attrs(node: Node<'_, '_>, label: Option<&str>) -> Ele
     ov
 }
 
-fn apply_style_attributes(node: Node<'_, '_>, parent: &InheritedStyle) -> InheritedStyle {
+fn apply_style_attributes(
+    node: Node<'_, '_>,
+    parent: &InheritedStyle,
+    stylesheet: &CssStylesheet,
+) -> InheritedStyle {
     let mut style = parent.clone();
 
     let mut apply_prop = |key: &str, val: &str| {
@@ -921,6 +1078,7 @@ fn apply_style_attributes(node: Node<'_, '_>, parent: &InheritedStyle) -> Inheri
         }
     };
 
+    // 1. Presentation attributes (lowest precedence in CSS cascade, above inherited).
     for attr_name in [
         "display",
         "visibility",
@@ -940,6 +1098,43 @@ fn apply_style_attributes(node: Node<'_, '_>, parent: &InheritedStyle) -> Inheri
         }
     }
 
+    // 2. Embedded <style> CSS rules in specificity order: tag -> .class -> #id.
+    if !stylesheet.rules.is_empty() {
+        let tag_lower = node.tag_name().name().to_ascii_lowercase();
+        let classes: Vec<&str> = node
+            .attribute("class")
+            .map(|c| c.split_whitespace().collect())
+            .unwrap_or_default();
+        let node_id = node.attribute("id").map(str::trim);
+
+        for (sel, decls) in &stylesheet.rules {
+            if matches!(sel, CssSelector::Tag(t) if t == &tag_lower) {
+                for (k, v) in decls {
+                    apply_prop(k, v);
+                }
+            }
+        }
+        if !classes.is_empty() {
+            for (sel, decls) in &stylesheet.rules {
+                if matches!(sel, CssSelector::Class(c) if classes.contains(&c.as_str())) {
+                    for (k, v) in decls {
+                        apply_prop(k, v);
+                    }
+                }
+            }
+        }
+        if let Some(id) = node_id {
+            for (sel, decls) in &stylesheet.rules {
+                if matches!(sel, CssSelector::Id(target) if target == id) {
+                    for (k, v) in decls {
+                        apply_prop(k, v);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Inline style="..." (highest precedence).
     if let Some(inline_css) = node.attribute("style") {
         for decl in inline_css.split(';') {
             if let Some((k, v)) = decl.split_once(':') {
@@ -959,33 +1154,157 @@ fn parse_svg_color(val: &str) -> Option<Rgb> {
     if let Some(rgb) = Rgb::parse(trimmed) {
         return Some(rgb);
     }
+    if let Some(rgb) = parse_css_rgba_or_hsl(trimmed) {
+        return Some(rgb);
+    }
     match trimmed.to_ascii_lowercase().as_str() {
         "aqua" | "cyan" => Some(Rgb::new(0, 255, 255)),
         "beige" => Some(Rgb::new(245, 245, 220)),
+        "black" => Some(Rgb::new(0, 0, 0)),
+        "blue" => Some(Rgb::new(0, 0, 255)),
+        "brown" => Some(Rgb::new(165, 42, 42)),
+        "chocolate" => Some(Rgb::new(210, 105, 30)),
         "coral" => Some(Rgb::new(255, 127, 80)),
+        "cornflowerblue" => Some(Rgb::new(100, 149, 237)),
         "crimson" => Some(Rgb::new(220, 20, 60)),
         "darkblue" => Some(Rgb::new(0, 0, 139)),
+        "darkcyan" => Some(Rgb::new(0, 139, 139)),
+        "darkgray" | "darkgrey" => Some(Rgb::new(169, 169, 169)),
         "darkgreen" => Some(Rgb::new(0, 100, 0)),
+        "darkorange" => Some(Rgb::new(255, 140, 0)),
         "darkred" => Some(Rgb::new(139, 0, 0)),
+        "darkviolet" => Some(Rgb::new(148, 0, 211)),
+        "deeppink" => Some(Rgb::new(255, 20, 147)),
+        "deepskyblue" => Some(Rgb::new(0, 191, 255)),
+        "dimgray" | "dimgrey" => Some(Rgb::new(105, 105, 105)),
+        "dodgerblue" => Some(Rgb::new(30, 144, 255)),
+        "firebrick" => Some(Rgb::new(178, 34, 34)),
+        "forestgreen" => Some(Rgb::new(34, 139, 34)),
         "fuchsia" | "magenta" => Some(Rgb::new(255, 0, 255)),
         "gold" => Some(Rgb::new(255, 215, 0)),
+        "goldenrod" => Some(Rgb::new(218, 165, 32)),
+        "green" => Some(Rgb::new(0, 128, 0)),
         "grey" | "gray" => Some(Rgb::new(128, 128, 128)),
+        "hotpink" => Some(Rgb::new(255, 105, 180)),
         "indigo" => Some(Rgb::new(75, 0, 130)),
+        "ivory" => Some(Rgb::new(255, 255, 240)),
         "khaki" => Some(Rgb::new(240, 230, 140)),
+        "lavender" => Some(Rgb::new(230, 230, 250)),
+        "lightblue" => Some(Rgb::new(173, 216, 230)),
+        "lightgray" | "lightgrey" => Some(Rgb::new(211, 211, 211)),
+        "lightgreen" => Some(Rgb::new(144, 238, 144)),
+        "lightpink" => Some(Rgb::new(255, 182, 193)),
         "lime" => Some(Rgb::new(0, 255, 0)),
+        "limegreen" => Some(Rgb::new(50, 205, 50)),
+        "linen" => Some(Rgb::new(250, 240, 230)),
         "maroon" => Some(Rgb::new(128, 0, 0)),
+        "midnightblue" => Some(Rgb::new(25, 25, 112)),
         "navy" => Some(Rgb::new(0, 0, 128)),
         "olive" => Some(Rgb::new(128, 128, 0)),
         "orange" => Some(Rgb::new(255, 165, 0)),
+        "orangered" => Some(Rgb::new(255, 69, 0)),
+        "orchid" => Some(Rgb::new(218, 112, 214)),
+        "peru" => Some(Rgb::new(205, 133, 63)),
         "pink" => Some(Rgb::new(255, 192, 203)),
+        "plum" => Some(Rgb::new(221, 160, 221)),
         "purple" => Some(Rgb::new(128, 0, 128)),
+        "red" => Some(Rgb::new(255, 0, 0)),
+        "royalblue" => Some(Rgb::new(65, 105, 225)),
+        "saddlebrown" => Some(Rgb::new(139, 69, 19)),
+        "salmon" => Some(Rgb::new(250, 128, 114)),
+        "seagreen" => Some(Rgb::new(46, 139, 87)),
+        "sienna" => Some(Rgb::new(160, 82, 45)),
         "silver" => Some(Rgb::new(192, 192, 192)),
+        "skyblue" => Some(Rgb::new(135, 206, 235)),
+        "slateblue" => Some(Rgb::new(106, 90, 205)),
+        "slategray" | "slategrey" => Some(Rgb::new(112, 128, 144)),
+        "steelblue" => Some(Rgb::new(70, 130, 180)),
         "tan" => Some(Rgb::new(210, 180, 140)),
         "teal" => Some(Rgb::new(0, 128, 128)),
+        "tomato" => Some(Rgb::new(255, 99, 71)),
         "turquoise" => Some(Rgb::new(64, 224, 208)),
         "violet" => Some(Rgb::new(238, 130, 238)),
+        "wheat" => Some(Rgb::new(245, 222, 179)),
+        "white" => Some(Rgb::new(255, 255, 255)),
+        "yellow" => Some(Rgb::new(255, 255, 0)),
+        "yellowgreen" => Some(Rgb::new(154, 205, 50)),
         _ => None,
     }
+}
+
+fn parse_css_rgba_or_hsl(val: &str) -> Option<Rgb> {
+    let lower = val.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("rgb("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let tokens: Vec<&str> = inner
+            .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.len() >= 3 {
+            let parse_ch = |tok: &str| -> Option<u8> {
+                if let Some(pct) = tok.strip_suffix('%') {
+                    let v = pct.parse::<f64>().ok()?;
+                    Some((v.clamp(0.0, 100.0) * 2.55).round() as u8)
+                } else {
+                    let v = tok.parse::<f64>().ok()?;
+                    Some(v.clamp(0.0, 255.0).round() as u8)
+                }
+            };
+            return Some(Rgb::new(
+                parse_ch(tokens[0])?,
+                parse_ch(tokens[1])?,
+                parse_ch(tokens[2])?,
+            ));
+        }
+    }
+    if let Some(inner) = lower
+        .strip_prefix("hsla(")
+        .or_else(|| lower.strip_prefix("hsl("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let tokens: Vec<&str> = inner
+            .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if tokens.len() >= 3 {
+            let h = tokens[0]
+                .trim_end_matches("deg")
+                .parse::<f64>()
+                .ok()?
+                .rem_euclid(360.0);
+            let s = tokens[1].trim_end_matches('%').parse::<f64>().ok()?.clamp(0.0, 100.0) / 100.0;
+            let l = tokens[2].trim_end_matches('%').parse::<f64>().ok()?.clamp(0.0, 100.0) / 100.0;
+            let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+            let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+            let m = l - c * 0.5;
+            let (r1, g1, b1) = match h as u32 {
+                0..=59 => (c, x, 0.0),
+                60..=119 => (x, c, 0.0),
+                120..=179 => (0.0, c, x),
+                180..=239 => (0.0, x, c),
+                240..=299 => (x, 0.0, c),
+                _ => (c, 0.0, x),
+            };
+            return Some(Rgb::new(
+                ((r1 + m) * 255.0).round() as u8,
+                ((g1 + m) * 255.0).round() as u8,
+                ((b1 + m) * 255.0).round() as u8,
+            ));
+        }
+    }
+    None
+}
+
+fn parse_svg_length_user_or_em(raw: &str, font_size_user: f64) -> Option<f64> {
+    if let Some((num, unit)) = split_length_unit(raw) {
+        if unit == "em" || unit == "rem" {
+            return Some(num * font_size_user);
+        }
+    }
+    parse_svg_length_user(raw)
 }
 
 fn attr_len(node: Node<'_, '_>, name: &str) -> Option<f64> {

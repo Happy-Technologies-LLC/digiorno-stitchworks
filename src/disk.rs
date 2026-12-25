@@ -270,6 +270,7 @@ pub fn build_menu_assets(
     }
 
     let menu_dir = format!("MENU_{menu_index:02}");
+    let mut seen_slots = [false; MAX_MENU_DESIGNS];
     let mut assets = Vec::with_capacity(designs.len() + 1);
     for input in designs {
         if input.slot == 0 || input.slot as usize > MAX_DISK_DESIGNS {
@@ -277,6 +278,10 @@ pub fn build_menu_assets(
                 "design slot must be 1..={MAX_DISK_DESIGNS}, got {}",
                 input.slot
             );
+        }
+        let mslot = input.menu_slot();
+        if std::mem::replace(&mut seen_slots[(mslot - 1) as usize], true) {
+            bail!("menu slot {mslot} is used more than once in MENU_{menu_index:02}");
         }
         let bytes = build_shv(
             &input.design,
@@ -288,7 +293,7 @@ pub fn build_menu_assets(
         validate_generated_shv(&bytes)?;
         assets.push(BuiltMenuAsset {
             relative_path: PathBuf::from(&menu_dir)
-                .join(format!("DES{menu_index:02}_{:02}.SHV", input.menu_slot())),
+                .join(format!("DES{menu_index:02}_{:02}.SHV", mslot)),
             bytes,
         });
     }
@@ -303,7 +308,8 @@ pub(crate) fn discover_design_files(root_dir: &Path) -> Result<Vec<PathBuf>> {
     if !root_dir.is_dir() {
         bail!("{} is not a directory", root_dir.display());
     }
-    let mut by_stem: HashMap<String, PathBuf> = HashMap::new();
+    // Priority when multiple files share a stem: editable SVG > JSON > SHV > external stitch formats.
+    let mut by_stem: HashMap<String, (u8, PathBuf)> = HashMap::new();
     for entry in
         fs::read_dir(root_dir).with_context(|| format!("reading {}", root_dir.display()))?
     {
@@ -312,49 +318,63 @@ pub(crate) fn discover_design_files(root_dir: &Path) -> Result<Vec<PathBuf>> {
         if !path.is_file() {
             continue;
         }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        let is_svg = ext.as_deref() == Some("svg");
-        let is_json = ext.as_deref() == Some("json");
-        if !is_svg && !is_json {
+        let Some(fmt) = crate::formats::EmbroideryFormat::from_path(&path) else {
+            continue;
+        };
+        if fmt == crate::formats::EmbroideryFormat::Svg && is_generated_preview_svg(&path) {
             continue;
         }
-        if is_svg && is_generated_preview_svg(&path) {
+        if fmt == crate::formats::EmbroideryFormat::Json && !looks_like_inkstitch_json(&path) {
             continue;
         }
+        let priority = match fmt {
+            crate::formats::EmbroideryFormat::Svg => 4,
+            crate::formats::EmbroideryFormat::Json => 3,
+            crate::formats::EmbroideryFormat::Shv => 2,
+            _ => 1,
+        };
         let stem_key = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if is_svg {
-            // Prefer editable .svg over same-stem .json export.
-            by_stem.insert(stem_key, path);
-        } else {
-            by_stem.entry(stem_key).or_insert(path);
+        match by_stem.get(&stem_key) {
+            Some((existing_prio, _)) if *existing_prio >= priority => {}
+            _ => {
+                by_stem.insert(stem_key, (priority, path));
+            }
         }
     }
-    let mut paths: Vec<PathBuf> = by_stem.into_values().collect();
+    let mut paths: Vec<PathBuf> = by_stem.into_values().map(|(_, p)| p).collect();
     paths.sort_by(compare_paths_case_insensitive);
     Ok(paths)
+}
+
+fn looks_like_inkstitch_json(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return true;
+    };
+    let mut buf = [0u8; 4096];
+    let Ok(n) = file.read(&mut buf) else {
+        return true;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    // Skip Designer 1 CLI report JSONs (e.g. validation-report / inspect / export-disk reports).
+    let is_tool_report = (head.contains("\"summary_offset\"") && head.contains("\"color_rows\""))
+        || (head.contains("\"written_files\"") && head.contains("\"designs\""));
+    !is_tool_report
 }
 
 fn is_generated_preview_svg(path: &Path) -> bool {
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 1024];
     let Ok(n) = file.read(&mut buf) else {
         return false;
     };
     let head = String::from_utf8_lossy(&buf[..n]);
-    head.contains("data-designer1-generated=") && !is_svg_path_forced_source(&head)
-}
-
-fn is_svg_path_forced_source(_head: &str) -> bool {
-    false
+    head.contains("data-designer1-generated=")
 }
 
 fn compare_paths_case_insensitive(a: &PathBuf, b: &PathBuf) -> Ordering {
@@ -419,13 +439,14 @@ fn build_mhv_for_label(
         out.extend_from_slice(&label);
     }
     out.extend_from_slice(&[0x77, 0xfb, 0x06]);
-    for idx in 0..36 {
-        out.push(if idx < designs.len() {
-            (idx + 1) as u8
-        } else {
-            0
-        });
+    let mut zones = [0u8; 36];
+    for design in designs {
+        let slot = design.menu_slot();
+        if (1..=MAX_MENU_DESIGNS as u8).contains(&slot) {
+            zones[(slot - 1) as usize] = slot;
+        }
     }
+    out.extend_from_slice(&zones);
     debug_assert_eq!(out.len(), MHV_BITMAP_OFFSET - 2);
     out.push(MHV_BITMAP_HEIGHT as u8);
     out.push(MHV_BITMAP_WIDTH as u8);
@@ -488,20 +509,12 @@ fn padded_label_slots(labels: &[String], width: usize, count: usize) -> Vec<Vec<
 
 pub fn encode_label(label: &str, width: usize) -> Vec<u8> {
     let mut out = vec![0u8; width];
-    for (idx, byte) in label
-        .trim()
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_graphic() || b == b' ' {
-                b
-            } else {
-                b'_'
-            }
-        })
-        .take(width)
-        .enumerate()
-    {
-        out[idx] = byte;
+    for (idx, ch) in label.trim().chars().take(width).enumerate() {
+        out[idx] = if ch.is_ascii_graphic() || ch == ' ' {
+            ch as u8
+        } else {
+            b'_'
+        };
     }
     out
 }
@@ -536,9 +549,13 @@ pub fn render_mhv_preview_pixels(
     } else {
         MAX_MENU_DESIGNS
     };
-    for (idx, design) in designs.iter().take(visible_designs).enumerate() {
-        let col = idx % MHV_GRID_COLS;
-        let row = idx / MHV_GRID_COLS;
+    for design in designs.iter() {
+        let slot_idx = design.menu_slot().saturating_sub(1) as usize;
+        if slot_idx >= visible_designs {
+            continue;
+        }
+        let col = slot_idx % MHV_GRID_COLS;
+        let row = slot_idx / MHV_GRID_COLS;
         let cell_x = col * MHV_GRID_CELL_W;
         let cell_y = row * MHV_GRID_CELL_H;
         draw_menu_design_thumbnail(
@@ -552,12 +569,13 @@ pub fn render_mhv_preview_pixels(
             MHV_GRID_CELL_H,
         );
         let label = format!("{} {}", design.menu_slot(), design.label);
-        draw_text(
+        draw_text_clipped(
             &mut pixels,
             MHV_LOGICAL_WIDTH,
             MHV_LOGICAL_HEIGHT,
-            cell_x + 6,
+            cell_x + 4,
             cell_y + MHV_GRID_CELL_H - 14,
+            cell_x + MHV_GRID_CELL_W.saturating_sub(2),
             &label,
             MHV_TEXT_VALUE,
         );
@@ -874,13 +892,27 @@ fn draw_text(
     text: &str,
     value: u8,
 ) {
+    draw_text_clipped(pixels, width, height, x, y, width, text, value);
+}
+
+fn draw_text_clipped(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    max_x: usize,
+    text: &str,
+    value: u8,
+) {
+    let limit = max_x.min(width);
     let mut cursor = x;
     for ch in text.chars().take(20) {
-        draw_char(pixels, width, height, cursor, y, ch, value);
-        cursor += 6;
-        if cursor + 5 >= width {
+        if cursor + 5 > limit {
             break;
         }
+        draw_char(pixels, width, height, cursor, y, ch, value);
+        cursor += 6;
     }
 }
 
@@ -964,6 +996,16 @@ fn glyph(ch: char) -> [u8; 7] {
         '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
         '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x06, 0x04],
+        ':' => [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '+' => [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '&' => [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '#' => [0x0a, 0x0a, 0x1f, 0x0a, 0x1f, 0x0a, 0x0a],
         ' ' => [0; 7],
         _ => [0x1f, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
     }

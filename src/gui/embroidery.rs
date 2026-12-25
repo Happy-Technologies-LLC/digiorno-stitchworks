@@ -1,29 +1,282 @@
-//! Interactive top-thread preview, independent of the 2D inspection camera.
+//! Interactive top-thread preview, independent of the 2D inspection camera,
+//! plus headless/GUI high-resolution 3D PNG mockup rendering.
 mod renderer;
 mod scene;
 
-use super::{CanvasViewParams, Design};
+use super::{CanvasViewParams, Design, HoopPreset};
 use crate::color::Rgb;
+use crate::shv::{ShvOptions, build_shv_with_threads, decode_stitch_path, validate_generated_shv};
+use anyhow::{Context, Result};
 use eframe::egui_wgpu::RenderState;
-use egui::{PointerButton, Rect, Response, Ui, Vec2, vec2};
+use eframe::wgpu;
+use egui::{Color32, PointerButton, Pos2, Rect, Response, Stroke, Ui, Vec2, vec2};
 use renderer::Renderer;
 use scene::Scene;
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
 
-pub(super) const LINEN: Rgb = Rgb::new(222, 211, 189);
+pub const LINEN: Rgb = Rgb::new(222, 211, 189);
 const MAX_TILT: f32 = 72.0;
 const DEFAULT_LIGHT: f32 = 130.0;
 const DEFAULT_WIDTH: f32 = 0.36;
 
+/// Procedural normal-mapped fabric preset for the 3D embroidery preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FabricMaterial {
+    #[default]
+    Linen,
+    Denim,
+    Terry,
+    Velvet,
+    Canvas,
+}
+
+impl FabricMaterial {
+    pub const ALL: [Self; 5] = [
+        Self::Linen,
+        Self::Denim,
+        Self::Terry,
+        Self::Velvet,
+        Self::Canvas,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Linen => "Linen Weave",
+            Self::Denim => "Denim Twill",
+            Self::Terry => "Terry Towel",
+            Self::Velvet => "Velvet / Felt",
+            Self::Canvas => "Heavy Canvas",
+        }
+    }
+
+    pub const fn shader_id(self) -> u32 {
+        match self {
+            Self::Linen => 0,
+            Self::Denim => 1,
+            Self::Terry => 2,
+            Self::Velvet => 3,
+            Self::Canvas => 4,
+        }
+    }
+}
+
+impl FromStr for FabricMaterial {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linen" => Ok(Self::Linen),
+            "denim" | "twill" => Ok(Self::Denim),
+            "terry" | "towel" => Ok(Self::Terry),
+            "velvet" | "felt" => Ok(Self::Velvet),
+            "canvas" | "duck" => Ok(Self::Canvas),
+            other => Err(format!(
+                "unknown fabric {other:?}; use linen, denim, terry, velvet, or canvas"
+            )),
+        }
+    }
+}
+
+/// Thread fiber specular finish preset for the 3D embroidery preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadFinish {
+    #[default]
+    Rayon,
+    Polyester,
+    Cotton,
+    Metallic,
+}
+
+impl ThreadFinish {
+    pub const ALL: [Self; 4] = [Self::Rayon, Self::Polyester, Self::Cotton, Self::Metallic];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rayon => "Rayon (Silky)",
+            Self::Polyester => "Polyester (Crisp)",
+            Self::Cotton => "Matte Cotton",
+            Self::Metallic => "Metallic",
+        }
+    }
+
+    pub const fn shader_id(self) -> u32 {
+        match self {
+            Self::Rayon => 0,
+            Self::Polyester => 1,
+            Self::Cotton => 2,
+            Self::Metallic => 3,
+        }
+    }
+}
+
+impl FromStr for ThreadFinish {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rayon" | "silk" => Ok(Self::Rayon),
+            "poly" | "polyester" => Ok(Self::Polyester),
+            "cotton" | "matte" => Ok(Self::Cotton),
+            "metallic" | "metal" => Ok(Self::Metallic),
+            other => Err(format!(
+                "unknown thread finish {other:?}; use rayon, polyester, cotton, or metallic"
+            )),
+        }
+    }
+}
+
+/// Options for standalone offscreen 3D PNG mockup rendering (`designer1 render-3d`).
+#[derive(Debug, Clone)]
+pub struct Render3dOptions {
+    pub width: u32,
+    pub height: u32,
+    pub cloth: Rgb,
+    pub fabric: FabricMaterial,
+    pub finish: ThreadFinish,
+    pub tilt_deg: f32,
+    pub turn_deg: f32,
+    pub light_deg: f32,
+    pub thread_width_mm: f32,
+    pub show_travel: bool,
+}
+
+impl Default for Render3dOptions {
+    fn default() -> Self {
+        Self {
+            width: 1600,
+            height: 1200,
+            cloth: LINEN,
+            fabric: FabricMaterial::Linen,
+            finish: ThreadFinish::Rayon,
+            tilt_deg: 25.0,
+            turn_deg: 0.0,
+            light_deg: DEFAULT_LIGHT,
+            thread_width_mm: DEFAULT_WIDTH,
+            show_travel: false,
+        }
+    }
+}
+
+/// Render a high-resolution photorealistic 3D PNG mockup of `design` using a headless `wgpu` device.
+pub fn render_design_3d_png(design: &Design, opts: &Render3dOptions) -> Result<Vec<u8>> {
+    let (shv, thread_indices) = build_shv_with_threads(design, &ShvOptions::default())?;
+    let report = validate_generated_shv(&shv)?;
+    let (mut decoded, steps) = decode_stitch_path(&shv, &report);
+    for (thread, src_idx) in decoded.threads.iter_mut().zip(thread_indices.iter().copied()) {
+        if let Some(src) = design.threads.get(src_idx) {
+            *thread = src.clone();
+        }
+    }
+
+    let instance = wgpu::Instance::default();
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .or_else(|_| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+        }))
+    })
+    .context("finding a wgpu adapter for 3D rendering")?;
+    let (device, queue) = block_on(adapter.request_device(&Default::default()))
+        .context("creating headless wgpu device")?;
+
+    let mut renderer = Renderer::from_device(&device);
+    let radius = opts.thread_width_mm.clamp(0.18, 0.65) * 0.5;
+    let bounds = renderer.prepare_on_device(&device, radius, || {
+        Scene::build(&decoded, &steps, &thread_indices, opts.show_travel)
+    });
+
+    let view = build_fit_view(bounds, opts.width, opts.height, opts);
+    let rgba =
+        renderer.render_offscreen_rgba(&device, &queue, opts.width, opts.height, view, steps.len())?;
+    crate::png::encode_rgba_png(opts.width, opts.height, &rgba)
+}
+
+fn build_fit_view(bounds: Rect, width: u32, height: u32, opts: &Render3dOptions) -> View {
+    let tilt = opts.tilt_deg.clamp(0.0, MAX_TILT);
+    let (sin, cos) = tilt.to_radians().sin_cos();
+    let right = Vec2::angled(opts.turn_deg.to_radians());
+    let up = vec2(-right.y, right.x);
+    // Project bounding corners under turn+tilt so the fitted mockup always has crisp margin.
+    let corners = [
+        bounds.left_top(),
+        bounds.right_top(),
+        bounds.left_bottom(),
+        bounds.right_bottom(),
+    ];
+    let center = bounds.center();
+    let mut max_px = 2.0_f32;
+    let mut max_py = 2.0_f32;
+    for corner in corners {
+        let d = corner - center;
+        max_px = max_px.max(d.dot(right).abs());
+        max_py = max_py.max((d.dot(up) * cos).abs());
+    }
+    let aspect = (width as f32 / height.max(1) as f32).max(0.1);
+    let pad = 1.16;
+    let half_w = (max_px * pad).max(max_py * pad * aspect);
+    let half_h = half_w / aspect;
+    let light = Vec2::angled(opts.light_deg.to_radians());
+    View {
+        focus: center.into(),
+        half_extent: [half_w, half_h],
+        right: right.into(),
+        tilt: [sin, cos],
+        cloth: opts.cloth.to_array().map(|c| c as f32 / 255.0),
+        radius: opts.thread_width_mm.clamp(0.18, 0.65) * 0.5,
+        light: [light.x * 0.8, light.y * 0.8, 0.6],
+        solo: u32::MAX,
+        fabric: opts.fabric.shader_id(),
+        finish: opts.finish.shader_id(),
+        _pad: [0; 2],
+    }
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct ThreadWaker(std::thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = TaskContext::from_waker(&waker);
+    let mut fut = std::pin::pin!(future);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
 pub(super) struct Preview {
     pub enabled: bool,
     pub cloth: Rgb,
+    pub fabric: FabricMaterial,
+    pub finish: ThreadFinish,
     travel: bool,
+    show_hoop: bool,
     pub gpu: Option<RenderState>,
     renderer: Option<Renderer>,
     camera: Camera,
     light: f32,
     width: f32,
-    cloth_changed: bool,
+    settings_changed: bool,
 }
 
 impl Default for Preview {
@@ -31,13 +284,16 @@ impl Default for Preview {
         Self {
             enabled: false,
             cloth: LINEN,
+            fabric: FabricMaterial::Linen,
+            finish: ThreadFinish::Rayon,
             travel: false,
+            show_hoop: true,
             gpu: None,
             renderer: None,
             camera: Camera::default(),
             light: DEFAULT_LIGHT,
             width: DEFAULT_WIDTH,
-            cloth_changed: false,
+            settings_changed: false,
         }
     }
 }
@@ -66,7 +322,67 @@ impl Preview {
     }
 
     pub fn take_cloth_change(&mut self, ui: &Ui) -> bool {
-        !ui.input(|i| i.pointer.any_down()) && std::mem::take(&mut self.cloth_changed)
+        !ui.input(|i| i.pointer.any_down()) && std::mem::take(&mut self.settings_changed)
+    }
+
+    /// Export the current 3D view at high resolution as PNG bytes using the live GUI GPU.
+    pub fn export_png(
+        &mut self,
+        design: &Design,
+        steps: &[crate::shv::ShvStep],
+        thread_indices: &[usize],
+        visible: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        let Some(gpu) = self.gpu.clone() else {
+            return render_design_3d_png(
+                design,
+                &Render3dOptions {
+                    width,
+                    height,
+                    cloth: self.cloth,
+                    fabric: self.fabric,
+                    finish: self.finish,
+                    tilt_deg: self.camera.tilt,
+                    turn_deg: self.camera.turn,
+                    light_deg: self.light,
+                    thread_width_mm: self.width,
+                    show_travel: self.travel,
+                },
+            );
+        };
+        let renderer = self.renderer.get_or_insert_with(|| Renderer::new(&gpu));
+        let radius = self.width * 0.5;
+        let bounds = renderer.prepare(&gpu, radius, || {
+            Scene::build(design, steps, thread_indices, self.travel)
+        });
+        let view = build_fit_view(
+            bounds,
+            width,
+            height,
+            &Render3dOptions {
+                width,
+                height,
+                cloth: self.cloth,
+                fabric: self.fabric,
+                finish: self.finish,
+                tilt_deg: self.camera.tilt,
+                turn_deg: self.camera.turn,
+                light_deg: self.light,
+                thread_width_mm: self.width,
+                show_travel: self.travel,
+            },
+        );
+        let rgba = renderer.render_offscreen_rgba(
+            &gpu.device,
+            &gpu.queue,
+            width,
+            height,
+            view,
+            visible,
+        )?;
+        crate::png::encode_rgba_png(width, height, &rgba)
     }
 
     pub fn controls(&mut self, ui: &mut Ui) {
@@ -78,7 +394,7 @@ impl Preview {
             .changed()
         {
             self.cloth = Rgb::new(color[0], color[1], color[2]);
-            self.cloth_changed = true;
+            self.settings_changed = true;
         }
         if ui
             .selectable_label(self.travel, "Jumps")
@@ -87,8 +403,15 @@ impl Preview {
         {
             self.toggle_travel();
         }
+        if ui
+            .selectable_label(self.show_hoop, "Hoop")
+            .on_hover_text("Project the active hoop boundary onto the fabric")
+            .clicked()
+        {
+            self.show_hoop = !self.show_hoop;
+        }
         ui.menu_button("View", |ui| {
-            ui.set_min_width(240.0);
+            ui.set_min_width(250.0);
             ui.strong("Camera");
             ui.add(
                 egui::Slider::new(&mut self.camera.turn, -180.0..=180.0)
@@ -102,6 +425,30 @@ impl Preview {
             );
             ui.separator();
             ui.strong("Materials & lighting");
+            egui::ComboBox::from_label("Fabric")
+                .selected_text(self.fabric.label())
+                .show_ui(ui, |ui| {
+                    for mat in FabricMaterial::ALL {
+                        if ui
+                            .selectable_value(&mut self.fabric, mat, mat.label())
+                            .changed()
+                        {
+                            self.settings_changed = true;
+                        }
+                    }
+                });
+            egui::ComboBox::from_label("Finish")
+                .selected_text(self.finish.label())
+                .show_ui(ui, |ui| {
+                    for fin in ThreadFinish::ALL {
+                        if ui
+                            .selectable_value(&mut self.finish, fin, fin.label())
+                            .changed()
+                        {
+                            self.settings_changed = true;
+                        }
+                    }
+                });
             ui.add(
                 egui::Slider::new(&mut self.light, 0.0..=360.0)
                     .suffix("°")
@@ -115,7 +462,9 @@ impl Preview {
             );
             if ui.button("Reset materials & lighting").clicked() {
                 self.cloth = LINEN;
-                self.cloth_changed = true;
+                self.fabric = FabricMaterial::Linen;
+                self.finish = ThreadFinish::Rayon;
+                self.settings_changed = true;
                 self.width = DEFAULT_WIDTH;
                 self.light = DEFAULT_LIGHT;
             }
@@ -125,11 +474,13 @@ impl Preview {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
         ui: &Ui,
         response: &Response,
         design: &Design,
+        hoop: HoopPreset,
         stacked: bool,
         visible: usize,
         params: &CanvasViewParams<'_>,
@@ -177,15 +528,23 @@ impl Preview {
             radius,
             light: [light.x * 0.8, light.y * 0.8, 0.6],
             solo: params.solo_thread.map_or(u32::MAX, |i| i as u32),
+            fabric: self.fabric.shader_id(),
+            finish: self.finish.shader_id(),
+            _pad: [0; 2],
         };
         let right = self.camera.right();
         let up = vec2(-right.y, right.x);
+        let scale = fit * self.camera.zoom;
+        let map_mm = |x_mm: f32, y_mm: f32| -> Pos2 {
+            let v = egui::pos2(x_mm, y_mm) - focus;
+            rect.center() + vec2(v.dot(right), -v.dot(up) * cos) * scale
+        };
+
         if params.resizing
             && let Some((id, old)) = renderer.cached_frame(view, visible)
         {
             // Keep the cached image aligned with the live route handles, even
             // when the playback controls switch between one and two rows.
-            let scale = fit * self.camera.zoom;
             let delta = egui::Pos2::from(old.focus) - focus;
             let offset = vec2(delta.dot(right), -delta.dot(up) * cos) * scale;
             let size = Vec2::from(old.half_extent) * (2.0 * scale);
@@ -208,19 +567,64 @@ impl Preview {
                 .corner_radius(8)
                 .paint_at(ui, rect);
         }
-        super::draw_guides(&ui.painter_at(rect), params.guides, |x, y| {
-            let v = egui::pos2(x, y) * 0.1 - focus;
-            rect.center() + vec2(v.dot(right), -v.dot(up) * cos) * (fit * self.camera.zoom)
-        });
+
+        let painter = ui.painter_at(rect);
+
+        // Project active Designer 1 hoop perimeter onto the 3D cloth plane.
+        if self.show_hoop
+            && let Some((hw_mm, hh_mm)) = hoop.dimensions_mm()
+        {
+            let half_w = hw_mm * 0.5;
+            let half_h = hh_mm * 0.5;
+            let fits = hoop.fits_design(params.stats);
+            let hoop_col = if fits {
+                Color32::from_rgba_unmultiplied(16, 185, 129, 200)
+            } else {
+                Color32::from_rgba_unmultiplied(239, 68, 68, 220)
+            };
+            let pts = [
+                map_mm(-half_w, half_h),
+                map_mm(half_w, half_h),
+                map_mm(half_w, -half_h),
+                map_mm(-half_w, -half_h),
+                map_mm(-half_w, half_h),
+            ];
+            painter.extend(egui::Shape::dashed_line(
+                &pts,
+                Stroke::new(1.75, hoop_col),
+                7.0,
+                4.0,
+            ));
+            painter.text(
+                pts[0] + vec2(6.0, 4.0),
+                egui::Align2::LEFT_TOP,
+                format!("{} mm", hoop.short_label()),
+                egui::TextStyle::Small.resolve(ui.style()),
+                hoop_col,
+            );
+        }
+
+        // Show live playback needle position in 3D when scrubbing/playing.
+        if visible > 0
+            && visible < params.stitch_steps.len()
+            && let Some(step) = params.stitch_steps.get(visible - 1)
+            && let Some(pt) = design.points.get(step.point_end.saturating_sub(1))
+        {
+            let pos = map_mm(pt.x as f32 * 0.1, pt.y as f32 * 0.1);
+            let needle_color = params.theme.accent_fill;
+            let stroke = Stroke::new(1.8, needle_color);
+            painter.circle_stroke(pos, 6.5, stroke);
+            painter.line_segment([pos - vec2(10.0, 0.0), pos + vec2(10.0, 0.0)], stroke);
+            painter.line_segment([pos - vec2(0.0, 10.0), pos + vec2(0.0, 10.0)], stroke);
+        }
+
+        super::draw_guides(&painter, params.guides, |x, y| map_mm(x * 0.1, y * 0.1));
         super::draw_route_handles(
             ui,
             response,
             params,
             action,
-            |x, y| {
-                let v = egui::pos2(x as f32, y as f32) * 0.1 - focus;
-                rect.center() + vec2(v.dot(right), -v.dot(up) * cos) * (fit * self.camera.zoom)
-            },
+            |x, y| map_mm(x as f32 * 0.1, y as f32 * 0.1),
             |p| {
                 let point = focus + self.camera.on_cloth(p - rect.center(), fit);
                 [point.x * 10.0, point.y * 10.0]
@@ -311,6 +715,9 @@ struct View {
     radius: f32,
     light: [f32; 3],
     solo: u32,
+    fabric: u32,
+    finish: u32,
+    _pad: [u32; 2],
 }
 
 #[cfg(test)]
@@ -349,5 +756,26 @@ mod tests {
         assert_eq!(preview.camera.pan, Vec2::ZERO);
         assert_eq!(preview.camera.zoom, 1.0);
         assert_eq!(preview.cloth, Rgb::new(11, 40, 60));
+    }
+
+    #[test]
+    fn headless_3d_png_render_produces_valid_png_when_wgpu_is_available() {
+        if super::super::tests::preview_gpu().is_none() {
+            return;
+        }
+        let design = super::super::tests::sample_design("Render3D", 120);
+        let png = render_design_3d_png(
+            &design,
+            &Render3dOptions {
+                width: 128,
+                height: 96,
+                fabric: FabricMaterial::Denim,
+                finish: ThreadFinish::Metallic,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(png.len() > 200);
     }
 }

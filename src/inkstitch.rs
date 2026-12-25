@@ -143,7 +143,17 @@ fn normalize_inkstitch(
         bail!("scale must be a finite positive number");
     }
 
-    let coords: Vec<(f64, f64)> = parsed.stitches.iter().map(|s| (s.x, s.y)).collect();
+    let positioned: Vec<(f64, f64)> = parsed
+        .stitches
+        .iter()
+        .filter(|s| StitchCommand::from_inkstitch_str(&s.command).is_positioning_move())
+        .map(|s| (s.x, s.y))
+        .collect();
+    let coords: Vec<(f64, f64)> = if positioned.is_empty() {
+        parsed.stitches.iter().map(|s| (s.x, s.y)).collect()
+    } else {
+        positioned
+    };
     let (cx, cy) = if options.center {
         let min_x = coords.iter().map(|(x, _)| *x).fold(f64::INFINITY, f64::min);
         let max_x = coords

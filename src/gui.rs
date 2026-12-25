@@ -1,12 +1,20 @@
-mod embroidery;
+mod density_view;
+pub mod embroidery;
 #[cfg(target_os = "linux")]
 mod resize;
+mod transform_ui;
+mod undo;
 
 use crate::color::{Rgb, SHV_PALETTE};
+use crate::density::{DENSITY_WARNING_PER_MM2, DensityMap};
 use crate::disk::{
     DiskDesignInput, DiskExportOptions, MAX_DISK_DESIGNS, MAX_MENU_DESIGNS, MENU_COUNT,
     MHV_PREVIEW_HEIGHT, MHV_PREVIEW_WIDTH, build_menu_assets, export_disk_from_designs,
     load_disk_designs, render_mhv_preview_pixels,
+};
+use crate::formats::{
+    ALL_SUPPORTED_EXTENSIONS, EmbroideryFormat, dst::write_dst, is_supported_design_path,
+    json_export::write_inkstitch_json, pes::write_pes,
 };
 use crate::gotek::{
     GotekDeviceCandidate, SLOT_COUNT, SlotDesignFile, SlotInspection, create_designer_disk_image,
@@ -25,18 +33,21 @@ use crate::model::{
 };
 use crate::preview::{
     DESIGNER1_PALETTE, SvgPreviewOptions, quantized_thread_index, render_design_svg,
-    render_sew_out_sheet_svg,
+    render_sew_out_sheet_svg_with_brand,
 };
 use crate::shv::{
     ColorStopBoundary, ShvOptions, ShvReadbackReport, ShvStep, ShvStepKind, build_shv_with_threads,
     color_stop_boundaries, decode_stitch_path, parse_generated_shv, validate_generated_shv,
 };
 use crate::svg::{
-    EmbroideryFontId, LetterTrimMode, RailReverseMode, StandaloneLettering, StitchKindChoice,
-    Guide, SvgCompileReport, SvgElementSummary, SvgStitchRecipe, UnderlayMode, compile_svg_file,
-    is_svg_path, save_sidecar_recipe, sidecar_recipe_path,
+    EmbroideryFontId, Guide, LetterTrimMode, RailReverseMode, StandaloneLettering,
+    StitchKindChoice, SvgCompileReport, SvgElementSummary, SvgStitchRecipe, UnderlayMode,
+    compile_svg_file, is_svg_path, optimize_sewing_order, save_sidecar_recipe, sidecar_recipe_path,
 };
+use crate::threads::{ThreadBrand, match_thread};
+use crate::transform::{DesignTransform, apply_design_transform};
 use crate::updater::{self, PreparedUpdate, UpdateInfo};
+use embroidery::{FabricMaterial, ThreadFinish};
 use eframe::egui;
 use egui::{
     Color32, ColorImage, CornerRadius, CursorIcon, Key, Margin, Pos2, Rect, Sense, Stroke,
@@ -80,16 +91,23 @@ enum CanvasColorMode {
     ThreadRgb,
     Machine4Bpp,
     LengthHeatmap,
+    DensityHeatmap,
 }
 
 impl CanvasColorMode {
-    const ALL: [Self; 3] = [Self::ThreadRgb, Self::Machine4Bpp, Self::LengthHeatmap];
+    const ALL: [Self; 4] = [
+        Self::ThreadRgb,
+        Self::Machine4Bpp,
+        Self::LengthHeatmap,
+        Self::DensityHeatmap,
+    ];
 
     fn short_label(self) -> &'static str {
         match self {
             Self::ThreadRgb => "RGB",
             Self::Machine4Bpp => "4bpp",
-            Self::LengthHeatmap => "Heatmap",
+            Self::LengthHeatmap => "Length",
+            Self::DensityHeatmap => "Density",
         }
     }
 
@@ -97,13 +115,15 @@ impl CanvasColorMode {
         match self {
             Self::ThreadRgb => Self::Machine4Bpp,
             Self::Machine4Bpp => Self::LengthHeatmap,
-            Self::LengthHeatmap => Self::ThreadRgb,
+            Self::LengthHeatmap => Self::DensityHeatmap,
+            Self::DensityHeatmap => Self::ThreadRgb,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum PlaybackSpeed {
+    RealTime,
     Half,
     #[default]
     Normal,
@@ -113,7 +133,8 @@ enum PlaybackSpeed {
 }
 
 impl PlaybackSpeed {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
+        Self::RealTime,
         Self::Half,
         Self::Normal,
         Self::Fast2x,
@@ -123,6 +144,7 @@ impl PlaybackSpeed {
 
     fn label(self) -> &'static str {
         match self {
+            Self::RealTime => "600 SPM",
             Self::Half => "0.5×",
             Self::Normal => "1×",
             Self::Fast2x => "2×",
@@ -131,13 +153,19 @@ impl PlaybackSpeed {
         }
     }
 
-    fn multiplier(self) -> f64 {
+    /// Stitches per second for stitch-rate-aware simulation.
+    fn stitches_per_second(self, total_steps: usize) -> f64 {
+        let total = total_steps.max(1) as f64;
         match self {
-            Self::Half => 0.5,
-            Self::Normal => 1.0,
-            Self::Fast2x => 2.0,
-            Self::Fast4x => 4.0,
-            Self::Fast8x => 8.0,
+            // Authentic Designer 1 operating speed: 600 SPM = 10 stitches/sec.
+            Self::RealTime => 10.0,
+            // Relative speeds scale comfortably with design length while staying smooth
+            // on both tiny motifs (~50 st) and dense jacket backs (~25,000 st).
+            Self::Half => (total * 0.11).clamp(15.0, 250.0),
+            Self::Normal => (total * 0.22).clamp(35.0, 600.0),
+            Self::Fast2x => (total * 0.44).clamp(80.0, 1400.0),
+            Self::Fast4x => (total * 0.88).clamp(180.0, 3200.0),
+            Self::Fast8x => (total * 1.76).clamp(400.0, 7500.0),
         }
     }
 
@@ -170,9 +198,13 @@ struct GuiSettings {
     dark_mode: bool,
     canvas_backdrop: CanvasBackdrop,
     cloth_color: Rgb,
+    fabric_material: FabricMaterial,
+    thread_finish: ThreadFinish,
+    thread_brand: ThreadBrand,
     auto_reload_folder: bool,
     live_watch: bool,
     playback_speed: PlaybackSpeed,
+    pause_on_stop: bool,
     recent_paths: Vec<PathBuf>,
 }
 
@@ -184,9 +216,13 @@ impl Default for GuiSettings {
             dark_mode: true,
             canvas_backdrop: CanvasBackdrop::LinenLight,
             cloth_color: embroidery::LINEN,
+            fabric_material: FabricMaterial::default(),
+            thread_finish: ThreadFinish::default(),
+            thread_brand: ThreadBrand::default(),
             auto_reload_folder: false,
             live_watch: true,
             playback_speed: PlaybackSpeed::Normal,
+            pause_on_stop: false,
             recent_paths: Vec::new(),
         }
     }
@@ -493,6 +529,7 @@ struct Canvas {
     stats: DesignStats,
     metrics: StitchMetrics,
     preflight: DesignPreflight,
+    density: DensityMap,
     boundaries: Vec<ColorStopBoundary>,
 }
 
@@ -502,7 +539,9 @@ struct Designer1App {
     disk_root: Option<PathBuf>,
     disk_designs: Vec<DiskDesignInput>,
     selected_disk_index: Option<usize>,
+    raw_design: Option<Design>,
     design: Option<Design>,
+    transform: DesignTransform,
     shv_bytes: Option<Vec<u8>>,
     report: Option<ShvReadbackReport>,
     preview_bytes: Option<Vec<u8>>,
@@ -514,6 +553,7 @@ struct Designer1App {
     center: bool,
     input_y_axis: InputYAxis,
     signature: SignatureMode,
+    thread_brand: ThreadBrand,
     path_view: PathView,
     solo_thread: Option<usize>,
     stitch_scrub_pct: f64,
@@ -523,6 +563,8 @@ struct Designer1App {
     visible_stitches: usize,
     stitch_playing: bool,
     playback_speed: PlaybackSpeed,
+    pause_on_stop: bool,
+    play_stitch_cursor: f64,
     last_play_tick: Option<Instant>,
     canvas_hover_mm: Option<(f32, f32)>,
     embroidery: embroidery::Preview,
@@ -541,6 +583,7 @@ struct Designer1App {
     stashed_folder: Option<StashedFolderWorkspace>,
     gotek_preview_source: Option<(u16, String)>,
     svg_report: Option<SvgCompileReport>,
+    recipe_undo: undo::UndoStack<SvgStitchRecipe>,
     selected_svg_element: Option<String>,
     hovered_svg_element: Option<String>,
     stitcher_color_draft: (String, String),
@@ -588,7 +631,9 @@ impl Default for Designer1App {
             disk_root: None,
             disk_designs: Vec::new(),
             selected_disk_index: None,
+            raw_design: None,
             design: None,
+            transform: DesignTransform::default(),
             shv_bytes: None,
             report: None,
             preview_bytes: None,
@@ -599,6 +644,7 @@ impl Default for Designer1App {
             center: true,
             input_y_axis: InputYAxis::Down,
             signature: SignatureMode::Official,
+            thread_brand: ThreadBrand::default(),
             path_view: PathView::default(),
             solo_thread: None,
             stitch_scrub_pct: 100.0,
@@ -608,6 +654,8 @@ impl Default for Designer1App {
             visible_stitches: 0,
             stitch_playing: false,
             playback_speed: PlaybackSpeed::Normal,
+            pause_on_stop: false,
+            play_stitch_cursor: 0.0,
             last_play_tick: None,
             canvas_hover_mm: None,
             embroidery: embroidery::Preview::default(),
@@ -626,6 +674,7 @@ impl Default for Designer1App {
             stashed_folder: None,
             gotek_preview_source: None,
             svg_report: None,
+            recipe_undo: undo::UndoStack::default(),
             selected_svg_element: None,
             hovered_svg_element: None,
             stitcher_color_draft: (String::new(), String::new()),
@@ -756,9 +805,13 @@ impl Designer1App {
         app.dark_mode = settings.dark_mode;
         app.path_view.backdrop = settings.canvas_backdrop;
         app.embroidery.cloth = settings.cloth_color;
+        app.embroidery.fabric = settings.fabric_material;
+        app.embroidery.finish = settings.thread_finish;
+        app.thread_brand = settings.thread_brand;
         app.auto_reload_folder = settings.auto_reload_folder;
         app.live_watch = settings.live_watch;
         app.playback_speed = settings.playback_speed;
+        app.pause_on_stop = settings.pause_on_stop;
         app.recent_paths = settings.recent_paths;
         if let Some(dir) = settings.last_open_dir.as_ref().filter(|p| p.is_dir()) {
             app.last_open_dir = dir.clone();
@@ -790,9 +843,13 @@ impl Designer1App {
             dark_mode: self.dark_mode,
             canvas_backdrop: self.path_view.backdrop,
             cloth_color: self.embroidery.cloth,
+            fabric_material: self.embroidery.fabric,
+            thread_finish: self.embroidery.finish,
+            thread_brand: self.thread_brand,
             auto_reload_folder: self.auto_reload_folder,
             live_watch: self.live_watch,
             playback_speed: self.playback_speed,
+            pause_on_stop: self.pause_on_stop,
             recent_paths: self.recent_paths.clone(),
         };
         let _ = settings.save();
@@ -934,7 +991,6 @@ impl Designer1App {
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.to_ascii_lowercase());
         match ext.as_deref() {
-            Some("svg") | Some("json") => self.load_source_file(path),
             Some("shv") => self.load_shv_file(path),
             Some("img") => {
                 if let Some(parent) = path.parent() {
@@ -947,9 +1003,10 @@ impl Designer1App {
                 self.schedule_gotek_slot_inspection(Duration::ZERO);
                 self.status = format!("Selected Gotek bank image {}", path.display());
             }
+            _ if is_supported_design_path(&path) => self.load_source_file(path),
             _ => {
                 self.error = Some(format!(
-                    "Unsupported file: {} (expected folder, .svg, .json, .shv, or .img)",
+                    "Unsupported file: {} (expected folder, .svg, .json, .shv, .pes, .dst, .vp3, .jef, .exp, or .img)",
                     path.display()
                 ));
             }
@@ -996,7 +1053,7 @@ impl Designer1App {
                             ui.heading("Drop to open");
                             ui.label(
                                 egui::RichText::new(
-                                    "Supports .svg, .json, .shv, .img, or a disk folder",
+                                    "Supports .svg, .json, .shv, .pes, .dst, .vp3, .jef, .exp, .img, or a disk folder",
                                 )
                                 .weak(),
                             );
@@ -1116,6 +1173,42 @@ impl Designer1App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.show_shortcuts_window {
+                self.show_shortcuts_window = false;
+            } else if self.solo_thread.is_some() {
+                self.solo_thread = None;
+            } else if self.selected_svg_element.is_some() {
+                self.selected_svg_element = None;
+            }
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Questionmark) || (i.modifiers.shift && i.key_pressed(Key::Slash))) {
+            self.show_shortcuts_window = !self.show_shortcuts_window;
+            return;
+        }
+        // Stitcher Undo / Redo (Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y)
+        if self.svg_report.is_some() {
+            let redo = ctx.input(|i| {
+                i.modifiers.command
+                    && if i.modifiers.shift {
+                        i.key_pressed(Key::Z)
+                    } else {
+                        i.key_pressed(Key::Y)
+                    }
+            });
+            let undo = ctx.input(|i| {
+                i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::Z)
+            });
+            if redo {
+                self.redo_svg_recipe();
+                return;
+            }
+            if undo {
+                self.undo_svg_recipe();
+                return;
+            }
+        }
         let refresh_pressed = (self.disk_root.is_some() || self.input_path.is_some())
             && ctx.input(|i| {
                 i.key_pressed(Key::F5) || (i.modifiers.command && i.key_pressed(Key::R))
@@ -1136,42 +1229,58 @@ impl Designer1App {
             let first = self.viewed_menu_range().start;
             for (offset, key) in slot_keys.into_iter().enumerate() {
                 let idx = first + offset;
-                if idx < self.disk_designs.len() && ctx.input(|i| i.key_pressed(key)) {
+                if idx < self.disk_designs.len()
+                    && ctx.input(|i| i.key_pressed(key) && i.modifiers.is_none())
+                {
                     self.select_disk_design(idx);
                     return;
                 }
             }
         }
         if self.design.is_some() {
-            if ctx.input(|i| i.key_pressed(Key::Space)) {
+            if ctx.input(|i| i.key_pressed(Key::Space) && i.modifiers.is_none()) {
                 self.toggle_stitch_playback();
+            }
+            if ctx.input(|i| i.key_pressed(Key::Home)) {
+                self.set_visible_stitches_manual(0);
+            }
+            if ctx.input(|i| i.key_pressed(Key::End)) {
+                self.set_visible_stitches_manual(self.stitch_steps.len());
             }
             if ctx.input(|i| i.key_pressed(Key::V) && i.modifiers.is_none()) {
                 self.embroidery.enabled = !self.embroidery.enabled;
             }
-            if ctx.input(|i| i.key_pressed(Key::G)) {
+            if ctx.input(|i| i.key_pressed(Key::G) && i.modifiers.is_none()) {
                 self.embroidery.enabled = false;
                 self.path_view.show_cm_grid = !self.path_view.show_cm_grid;
             }
-            if ctx.input(|i| i.key_pressed(Key::J)) {
+            if ctx.input(|i| i.key_pressed(Key::J) && i.modifiers.is_none()) {
                 if self.embroidery.enabled {
                     self.embroidery.toggle_travel();
                 } else {
                     self.path_view.show_jumps = !self.path_view.show_jumps;
                 }
             }
-            if ctx.input(|i| i.key_pressed(Key::U)) {
+            if ctx.input(|i| i.key_pressed(Key::U) && i.modifiers.is_none()) {
                 self.path_view.show_guides = !self.path_view.show_guides;
             }
-            if ctx.input(|i| i.key_pressed(Key::H)) {
+            if ctx.input(|i| i.key_pressed(Key::H) && i.modifiers.is_none()) {
                 self.embroidery.enabled = false;
                 self.path_view.color_mode = self.path_view.color_mode.next();
             }
-            if ctx.input(|i| i.key_pressed(Key::F)) {
+            if ctx.input(|i| i.key_pressed(Key::F) && i.modifiers.is_none()) {
                 if self.embroidery.enabled {
                     self.embroidery.fit();
                 } else {
                     self.path_view.fit();
+                }
+            }
+            if !self.embroidery.enabled {
+                if ctx.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
+                    self.path_view.zoom = (self.path_view.zoom * 1.25).clamp(0.1, 20.0);
+                }
+                if ctx.input(|i| i.key_pressed(Key::Minus)) {
+                    self.path_view.zoom = (self.path_view.zoom / 1.25).clamp(0.1, 20.0);
                 }
             }
             let step_mag = if ctx.input(|i| i.modifiers.shift) {
@@ -1185,10 +1294,10 @@ impl Designer1App {
             if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
                 self.step_visible_stitches(step_mag);
             }
-            if ctx.input(|i| i.key_pressed(Key::OpenBracket)) {
+            if ctx.input(|i| i.key_pressed(Key::OpenBracket) && i.modifiers.is_none()) {
                 self.jump_to_adjacent_stop(-1);
             }
-            if ctx.input(|i| i.key_pressed(Key::CloseBracket)) {
+            if ctx.input(|i| i.key_pressed(Key::CloseBracket) && i.modifiers.is_none()) {
                 self.jump_to_adjacent_stop(1);
             }
         }
@@ -1197,6 +1306,7 @@ impl Designer1App {
     fn set_visible_stitches_manual(&mut self, target: usize) {
         let total = self.stitch_steps.len();
         self.visible_stitches = target.min(total);
+        self.play_stitch_cursor = self.visible_stitches as f64;
         self.stitch_scrub_pct = if total > 0 {
             100.0 * self.visible_stitches as f64 / total as f64
         } else {
@@ -1241,9 +1351,10 @@ impl Designer1App {
             if total == 0 {
                 return;
             }
-            if self.visible_stitches == total {
+            if self.visible_stitches >= total {
                 self.visible_stitches = 0;
             }
+            self.play_stitch_cursor = self.visible_stitches as f64;
             self.stitch_scrub_pct = 100.0 * self.visible_stitches as f64 / total as f64;
             self.stitch_playing = true;
             self.last_play_tick = Some(Instant::now());
@@ -1254,6 +1365,11 @@ impl Designer1App {
         if !self.stitch_playing || self.design.is_none() {
             return;
         }
+        let total = self.stitch_steps.len();
+        if total == 0 {
+            self.stitch_playing = false;
+            return;
+        }
         let now = Instant::now();
         let dt = self
             .last_play_tick
@@ -1261,11 +1377,31 @@ impl Designer1App {
             .unwrap_or(0.016)
             .min(0.1);
         self.last_play_tick = Some(now);
-        self.stitch_scrub_pct =
-            (self.stitch_scrub_pct + dt * 22.0 * self.playback_speed.multiplier()).min(100.0);
-        self.visible_stitches =
-            (self.stitch_scrub_pct / 100.0 * self.stitch_steps.len() as f64).round() as usize;
-        if self.stitch_scrub_pct >= 100.0 {
+        let prev_visible = self.visible_stitches;
+        let rate = self.playback_speed.stitches_per_second(total);
+        self.play_stitch_cursor = (self.play_stitch_cursor + dt * rate).min(total as f64);
+        let mut next_visible = (self.play_stitch_cursor.round() as usize).min(total);
+
+        if self.pause_on_stop && next_visible > prev_visible && let Some(canvas) = &self.canvas {
+            if let Some(boundary) = canvas
+                .boundaries
+                .iter()
+                .find(|b| b.start_step > prev_visible && b.start_step <= next_visible)
+            {
+                next_visible = boundary.start_step;
+                self.play_stitch_cursor = next_visible as f64;
+                self.visible_stitches = next_visible;
+                self.stitch_scrub_pct = 100.0 * next_visible as f64 / total as f64;
+                self.stitch_playing = false;
+                self.last_play_tick = None;
+                self.status = format!("Paused at Color Stop #{}", boundary.stop_index + 1);
+                return;
+            }
+        }
+
+        self.visible_stitches = next_visible;
+        self.stitch_scrub_pct = 100.0 * self.visible_stitches as f64 / total as f64;
+        if self.visible_stitches >= total {
             self.stitch_playing = false;
             self.last_play_tick = None;
         } else {
@@ -1295,6 +1431,13 @@ impl Designer1App {
                 if ui.button("Open Disk Folder…").clicked() {
                     ui.close();
                     self.pick_and_load_folder();
+                }
+                if ui
+                    .button("Open Embroidery File (PES/DST/VP3/JEF/EXP)…")
+                    .clicked()
+                {
+                    ui.close();
+                    self.pick_and_load_design_file();
                 }
                 if ui.button("Open JSON File…").clicked() {
                     ui.close();
@@ -1481,6 +1624,48 @@ impl Designer1App {
                         ui.close();
                         self.export_shv();
                     }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            self.design.is_some(),
+                            egui::Button::new("Export Tajima .DST…"),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_external_format(EmbroideryFormat::Dst);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.design.is_some(),
+                            egui::Button::new("Export Brother .PES…"),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_external_format(EmbroideryFormat::Pes);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.design.is_some(),
+                            egui::Button::new("Export Ink/Stitch .JSON…"),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_external_format(EmbroideryFormat::Json);
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            self.design.is_some(),
+                            egui::Button::new("Export 3D Studio Render (.png)…"),
+                        )
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_3d_png();
+                    }
                     if ui
                         .add_enabled(
                             self.design.is_some(),
@@ -1577,7 +1762,12 @@ impl Designer1App {
                     format!("{file} · SVG")
                 }
             } else {
-                format!("{file} · JSON")
+                let tag = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_uppercase())
+                    .unwrap_or_else(|| "JSON".to_owned());
+                format!("{file} · {tag}")
             };
         }
         if let Some(path) = &self.loaded_shv_path {
@@ -1634,7 +1824,27 @@ impl Designer1App {
             },
             |ui| {
                 if let Some((x, y)) = self.canvas_hover_mm {
-                    ui.monospace(format!("X {x:+6.1}, Y {y:+6.1} mm"));
+                    let density_val = self
+                        .canvas
+                        .as_ref()
+                        .map(|c| c.density.density_at_mm(x as f64, y as f64))
+                        .unwrap_or(0);
+                    if density_val > 0 {
+                        let color = if density_val >= DENSITY_WARNING_PER_MM2 {
+                            theme.warn_fg
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        ui.colored_label(
+                            color,
+                            egui::RichText::new(format!(
+                                "X {x:+6.1}, Y {y:+6.1} mm · {density_val}/mm²"
+                            ))
+                            .monospace(),
+                        );
+                    } else {
+                        ui.monospace(format!("X {x:+6.1}, Y {y:+6.1} mm"));
+                    }
                 }
             },
         );
@@ -1657,20 +1867,24 @@ impl Designer1App {
                         let rows = [
                             ("1 – 6", "Select slot 1–6 in the current menu (Folder mode)"),
                             ("Space", "Play / pause stitch simulation"),
+                            ("Home / End", "Jump to stitch 0 / final stitch"),
                             ("← / →", "Step -1 / +1 machine stitch (Shift: ±10)"),
                             ("[ / ]", "Jump to previous / next color stop"),
                             ("V", "Switch between 2D and 3D"),
                             ("G", "Toggle 1 cm grid in 2D"),
                             ("J", "Toggle jump lines in 2D or loose jump thread in 3D"),
                             ("U", "Toggle placement guides"),
-                            ("H", "Cycle color mode (RGB / 4bpp / Heatmap)"),
-                            ("F", "Fit design in canvas"),
-                            ("F5 / Ctrl+R", "Reload active SVG or disk folder"),
+                            ("H", "Cycle color mode (RGB / 4bpp / Length / Density)"),
+                            ("F / + / -", "Fit design or zoom in/out in 2D"),
+                            ("Ctrl+Z / Shift+Z", "Undo / redo SVG stitcher recipe edits"),
+                            ("Esc", "Clear solo stop, element selection, or close popup"),
+                            ("?", "Toggle this shortcuts window"),
+                            ("F5 / Ctrl+R", "Reload active design or disk folder"),
                             ("Drag", "Pan in 2D or rotate and tilt in 3D"),
                             ("Right / Shift drag", "Pan in 3D"),
-                            ("Click (Stitcher)", "Select SVG element on canvas"),
+                            ("Click canvas", "Select SVG element on canvas"),
                             ("Scroll", "Cursor-centered zoom"),
-                            ("Drop file", "Load .svg, .json, .shv, .img, or folder"),
+                            ("Drop file", "Load .svg, .json, .shv, .pes, .dst, .vp3, .jef, .exp, .img, or folder"),
                         ];
                         for (key, desc) in rows {
                             ui.monospace(key);
@@ -2136,6 +2350,7 @@ impl Designer1App {
         let slot_badge = self.active_slot_badge();
         let boundaries = &canvas.boundaries;
         let mut name_changed = false;
+        let mut brand_changed = false;
 
         let mut pending_remap: Option<(usize, Option<u8>)> = None;
         let mut pending_reset_all = false;
@@ -2199,14 +2414,30 @@ impl Designer1App {
             ui.add_space(6.0);
             let any_override = design.threads.iter().any(Thread::has_shv_override);
             ui.horizontal(|ui| {
-                ui.strong("Thread Stops").on_hover_text("Click a thread to show it alone. Click again to show all.");
+                ui.strong("Thread Stops")
+                    .on_hover_text("Click a thread to show it alone. Click again to show all.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("thread_brand_combo")
+                        .width(64.0)
+                        .selected_text(self.thread_brand.short_label())
+                        .show_ui(ui, |ui| {
+                            for brand in ThreadBrand::ALL {
+                                if ui
+                                    .selectable_value(&mut self.thread_brand, brand, brand.label())
+                                    .changed()
+                                {
+                                    brand_changed = true;
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Match thread colors to a commercial 40wt spool catalog");
                     if self.solo_thread.is_some() && ui.small_button("Show all").clicked() {
                         self.solo_thread = None;
                     }
                     if any_override
                         && ui
-                            .small_button("Reset colors")
+                            .small_button("Reset")
                             .on_hover_text("Revert all manual SHV color overrides to automatic")
                             .clicked()
                     {
@@ -2258,12 +2489,17 @@ impl Designer1App {
 
                 row_frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let spool_match = match_thread(rgb, self.thread_brand);
                         let solo_resp = ui
                             .horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 paint_color_dot(ui, source_color, swatch_stroke);
-                                let mut name_text =
-                                    egui::RichText::new(thread.display_name());
+                                let display_title = if let Some(m) = spool_match {
+                                    format!("{} · #{}", thread.display_name(), m.catalog_number)
+                                } else {
+                                    thread.display_name().to_owned()
+                                };
+                                let mut name_text = egui::RichText::new(display_title);
                                 if is_solo {
                                     name_text = name_text.strong();
                                 }
@@ -2280,8 +2516,19 @@ impl Designer1App {
                             .unwrap_or_else(|| shv_color.rgb.to_hex());
                         let stop_sew = stop.map_or(0.0, |s| s.sew_seconds);
                         let stop_top_m = stop.map_or(0.0, |s| s.top_thread_m);
+                        let spool_line = if let Some(m) = spool_match {
+                            format!(
+                                "\nSpool match: {} ({}) · ΔE {:.1} ({})",
+                                m.short_code(),
+                                m.name,
+                                m.delta_e,
+                                m.quality_label()
+                            )
+                        } else {
+                            String::new()
+                        };
                         let solo_resp = solo_resp.on_hover_text(format!(
-                            "Stop #{}: {} · Source {} · SHV #{} ({})\n\
+                            "Stop #{}: {} · Source {} · SHV #{} ({}){spool_line}\n\
                              {} stitches · ~{} sew · {:.2} m ({:.1} yd) top thread\nClick to solo/unsolo",
                             idx + 1,
                             thread.display_name(),
@@ -2408,6 +2655,9 @@ impl Designer1App {
         if name_changed {
             self.apply_name_override_change();
         }
+        if brand_changed {
+            self.save_settings();
+        }
         if pending_reset_all {
             self.reset_all_thread_overrides();
         } else if let Some((idx, shv_idx)) = pending_remap {
@@ -2422,8 +2672,8 @@ impl Designer1App {
         let Some(canvas) = &self.canvas else {
             return;
         };
-        let preflight = &canvas.preflight;
-        let metrics = &canvas.metrics;
+        let preflight = canvas.preflight.clone();
+        let metrics = canvas.metrics.clone();
 
         let err_count = preflight
             .issues
@@ -2435,6 +2685,11 @@ impl Designer1App {
             .iter()
             .filter(|i| i.severity == PreflightSeverity::Warning)
             .count();
+
+        let mut locate_target: Option<(f64, f64, String)> = None;
+        let mut quick_rotate_90 = false;
+        let mut quick_merge_stops = false;
+        let mut quick_split_long = false;
 
         card_frame(theme).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -2463,8 +2718,13 @@ impl Designer1App {
                 .as_deref()
                 .map(|h| format!("Fits {h} mm"))
                 .unwrap_or_else(|| "Exceeds 150×360 mm".to_owned());
+            let density_suffix = if preflight.peak_density_per_mm2 > 0 {
+                format!(" · peak {}/mm²", preflight.peak_density_per_mm2)
+            } else {
+                String::new()
+            };
             ui.label(egui::RichText::new(format!(
-                "{hoop_text} · max {:.1} mm · avg {:.1} mm",
+                "{hoop_text} · max {:.1} mm · avg {:.1} mm{density_suffix}",
                 preflight.max_stitch_mm, metrics.avg_stitch_mm
             )));
 
@@ -2477,6 +2737,16 @@ impl Designer1App {
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(color, icon);
+                    if let Some((x, y)) = issue.at_mm {
+                        if ui
+                            .small_button(icons::CROSSHAIR)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(format!("Locate at ({x:+.1}, {y:+.1}) mm on canvas"))
+                            .clicked()
+                        {
+                            locate_target = Some((x, y, issue.code.clone()));
+                        }
+                    }
                     ui.add(
                         egui::Label::new(egui::RichText::new(&issue.message).color(color))
                             .selectable(true),
@@ -2484,34 +2754,126 @@ impl Designer1App {
                 });
             }
 
-            if (preflight.long_stitch_count_7mm > 0
+            let show_length_btn = (preflight.long_stitch_count_7mm > 0
                 || preflight.split_stitch_count_12_7mm > 0
                 || preflight.dense_knot_clusters > 0)
                 && (self.embroidery.enabled
-                    || self.path_view.color_mode != CanvasColorMode::LengthHeatmap)
+                    || self.path_view.color_mode != CanvasColorMode::LengthHeatmap);
+            let show_density_btn = preflight.peak_density_per_mm2 >= DENSITY_WARNING_PER_MM2
+                && (self.embroidery.enabled
+                    || self.path_view.color_mode != CanvasColorMode::DensityHeatmap);
+            let show_rotate_btn = preflight.fits_rotated_90_hoop.is_some();
+            let show_merge_btn = !preflight.duplicate_adjacent_shv_stops.is_empty()
+                && !self.transform.merge_adjacent_shv_stops;
+            let show_split_btn =
+                preflight.long_stitch_count_7mm > 0 && self.transform.split_long_stitches_mm.is_none();
+
+            if show_rotate_btn
+                || show_merge_btn
+                || show_split_btn
+                || show_density_btn
+                || show_length_btn
             {
                 ui.add_space(4.0);
-                if ui
-                    .small_button(format!("{} Inspect Length Heatmap", icons::GAUGE))
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.embroidery.enabled = false;
-                    self.path_view.color_mode = CanvasColorMode::LengthHeatmap;
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if show_rotate_btn
+                        && let Some(hoop) = &preflight.fits_rotated_90_hoop
+                        && ui
+                            .small_button(format!("↻ Rotate 90° ({hoop})"))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        quick_rotate_90 = true;
+                    }
+                    if show_merge_btn
+                        && ui
+                            .small_button("Merge Duplicate Stops")
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        quick_merge_stops = true;
+                    }
+                    if show_split_btn
+                        && ui
+                            .small_button("Split >7 mm")
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        quick_split_long = true;
+                    }
+                    if show_density_btn
+                        && ui
+                            .small_button(format!("{} Density Map", icons::GAUGE))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        self.embroidery.enabled = false;
+                        self.path_view.color_mode = CanvasColorMode::DensityHeatmap;
+                    }
+                    if show_length_btn
+                        && ui
+                            .small_button(format!("{} Length Map", icons::GAUGE))
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        self.embroidery.enabled = false;
+                        self.path_view.color_mode = CanvasColorMode::LengthHeatmap;
+                    }
+                });
             }
         });
+
+        if let Some((x, y, code)) = locate_target {
+            self.embroidery.enabled = false;
+            if code.contains("density") {
+                self.path_view.color_mode = CanvasColorMode::DensityHeatmap;
+            } else if code.contains("stitch") || code.contains("knot") {
+                self.path_view.color_mode = CanvasColorMode::LengthHeatmap;
+            }
+            self.path_view.pending_focus_mm = Some((x as f32, y as f32));
+            self.path_view.focus_marker = Some((x as f32, y as f32, Instant::now()));
+            self.status = format!("Focused preflight marker at ({x:+.1}, {y:+.1}) mm");
+        }
+        if quick_rotate_90 {
+            self.transform.rotate_deg = (self.transform.rotate_deg + 90.0).rem_euclid(360.0);
+            self.reapply_transform();
+            self.auto_select_hoop_for_current_design();
+            self.status = "Rotated design 90° to fit a smaller hoop".to_owned();
+        } else if quick_merge_stops {
+            self.transform.merge_adjacent_shv_stops = true;
+            self.reapply_transform();
+            self.status = "Merged consecutive duplicate SHV color stops".to_owned();
+        } else if quick_split_long {
+            self.transform.split_long_stitches_mm = Some(7.0);
+            self.reapply_transform();
+            self.status = "Split stitches longer than 7.0 mm".to_owned();
+        }
     }
 
     fn show_adjust_and_format_disclosure(&mut self, ui: &mut egui::Ui) {
-        let summary = format!("Adjust & Format ({:.2}×)", self.scale);
+        let summary = if self.transform.is_identity() {
+            format!("Transform & Format ({:.2}×)", self.scale)
+        } else {
+            "Transform & Format • Active".to_owned()
+        };
         egui::CollapsingHeader::new(summary)
             .id_salt("adjust_and_format_disclosure")
             .default_open(false)
             .show(ui, |ui| {
+                let transform_changed =
+                    transform_ui::show_transform_controls(ui, &mut self.transform);
+                if transform_changed {
+                    self.reapply_transform();
+                    return;
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Source & SHV Options").small().weak());
+
                 let mut changed = false;
                 ui.horizontal(|ui| {
-                    ui.label("Scale");
+                    ui.label("Input Scale");
                     if ui
                         .add(
                             egui::DragValue::new(&mut self.scale)
@@ -2674,10 +3036,39 @@ impl Designer1App {
         self.input_path.clone().filter(|p| is_svg_path(p))
     }
 
-    fn apply_svg_recipe_edit(&mut self, mut next_recipe: SvgStitchRecipe) {
+    fn apply_svg_recipe_edit(&mut self, next_recipe: SvgStitchRecipe) {
+        self.apply_svg_recipe_edit_inner(next_recipe, true);
+    }
+
+    fn undo_svg_recipe(&mut self) {
+        let Some(current) = self.svg_report.as_ref().map(|r| r.recipe.clone()) else {
+            return;
+        };
+        if let Some(prev) = self.recipe_undo.undo(current) {
+            self.apply_svg_recipe_edit_inner(prev, false);
+            self.status = "Undid last stitcher edit".to_owned();
+        }
+    }
+
+    fn redo_svg_recipe(&mut self) {
+        let Some(current) = self.svg_report.as_ref().map(|r| r.recipe.clone()) else {
+            return;
+        };
+        if let Some(next) = self.recipe_undo.redo(current) {
+            self.apply_svg_recipe_edit_inner(next, false);
+            self.status = "Redid stitcher edit".to_owned();
+        }
+    }
+
+    fn apply_svg_recipe_edit_inner(&mut self, mut next_recipe: SvgStitchRecipe, record_undo: bool) {
         let Some(svg_path) = self.active_svg_path() else {
             return;
         };
+        if record_undo
+            && let Some(prev) = self.svg_report.as_ref().map(|r| r.recipe.clone())
+        {
+            self.recipe_undo.push(prev);
+        }
         next_recipe.prune_empty_overrides();
         let mut report = match compile_svg_file(&svg_path, &self.load_options(), Some(&next_recipe))
         {
@@ -2694,7 +3085,7 @@ impl Designer1App {
         }
         // Stops may move, merge or split. Carry palette edits with the
         // originating element instead of applying them to the same slot.
-        if let (Some(prev), Some(design)) = (&self.svg_report, &self.design) {
+        if let (Some(prev), Some(design)) = (&self.svg_report, self.raw_design.as_ref().or(self.design.as_ref())) {
             let overrides: HashMap<_, _> = prev
                 .elements
                 .iter()
@@ -2722,7 +3113,15 @@ impl Designer1App {
         let saved_visible = self.visible_stitches;
         let was_end = saved_visible >= self.stitch_steps.len();
 
-        if let Err(err) = self.rebuild_from_design(report.design.clone()) {
+        self.raw_design = Some(report.design.clone());
+        let transformed = match self.apply_active_transform(&report.design) {
+            Ok(d) => d,
+            Err(err) => {
+                self.error = Some(format!("{err:#}"));
+                return;
+            }
+        };
+        if let Err(err) = self.rebuild_from_design(transformed.clone()) {
             self.error = Some(format!("{err:#}"));
             return;
         }
@@ -2733,7 +3132,7 @@ impl Designer1App {
         if let Some(idx) = self.selected_disk_index
             && let Some(item) = self.disk_designs.get_mut(idx)
         {
-            item.design = report.design.clone();
+            item.design = transformed;
             self.mhv_texture_dirty = true;
         }
         if let Some(root) = &self.disk_root {
@@ -2862,12 +3261,49 @@ impl Designer1App {
         let mut next_recipe = report.recipe.clone();
         let mut recipe_changed = false;
 
+        let mut do_undo = false;
+        let mut do_redo = false;
         card_frame(theme).show(ui, |ui| {
             let file_name = svg_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("design.svg");
-            ui.add(egui::Label::new(egui::RichText::new(file_name).strong()).selectable(true).truncate());
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(file_name).strong())
+                        .selectable(true)
+                        .truncate(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if ui
+                        .add_enabled(
+                            self.recipe_undo.can_redo(),
+                            egui::Button::new("Redo").small(),
+                        )
+                        .on_hover_text(format!(
+                            "Redo stitcher edit (Ctrl+Shift+Z · {} available)",
+                            self.recipe_undo.redo_len()
+                        ))
+                        .clicked()
+                    {
+                        do_redo = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            self.recipe_undo.can_undo(),
+                            egui::Button::new("Undo").small(),
+                        )
+                        .on_hover_text(format!(
+                            "Undo stitcher edit (Ctrl+Z · {} available)",
+                            self.recipe_undo.undo_len()
+                        ))
+                        .clicked()
+                    {
+                        do_undo = true;
+                    }
+                });
+            });
             ui.label(format!("{} elements · {} stitches", report.elements.len(), report.design.stats().stitches));
             ui.collapsing("File details", |ui| {
                 ui.style_mut().interaction.selectable_labels = true;
@@ -2935,7 +3371,30 @@ impl Designer1App {
                 {
                     recipe_changed = true;
                 }
+                if ui
+                    .checkbox(&mut next_recipe.remove_overlaps, "Remove Overlaps")
+                    .on_hover_text("Knock out lower tatami fills where later shapes sew on top to prevent dense bulletproof buildup")
+                    .changed()
+                {
+                    recipe_changed = true;
+                }
             });
+            if next_recipe.remove_overlaps {
+                ui.horizontal(|ui| {
+                    ui.label("Overlap margin");
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut next_recipe.overlap_margin_mm, 0.0..=1.2)
+                                .suffix(" mm")
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text("Pull-compensation safety margin kept inside overlying shapes")
+                        .changed()
+                    {
+                        recipe_changed = true;
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("Trim at");
                 if ui
@@ -2969,6 +3428,15 @@ impl Designer1App {
             }
         });
 
+        if do_undo {
+            self.undo_svg_recipe();
+            return None;
+        }
+        if do_redo {
+            self.redo_svg_recipe();
+            return None;
+        }
+
         recipe_changed.then_some(next_recipe)
     }
 
@@ -2984,6 +3452,7 @@ impl Designer1App {
         struct MovingElement(usize);
         let mut reorder = None;
         let mut reset = false;
+        let mut optimize_order = false;
 
         card_frame(theme).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -2996,11 +3465,21 @@ impl Designer1App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button(format!("{} Add Text", icons::PLUS))
-                        .on_hover_text("Add embroidery text")
+                        .small_button(format!("{} Text", icons::PLUS))
+                        .on_hover_text("Add standalone embroidery text")
                         .clicked()
                     {
                         add_text_clicked = true;
+                    }
+                    if report.elements.len() > 2
+                        && ui
+                            .small_button("Optimize")
+                            .on_hover_text(
+                                "Reorder objects within color groups (nearest-neighbor + 2-opt) to minimize jump threads",
+                            )
+                            .clicked()
+                    {
+                        optimize_order = true;
                     }
                 });
             });
@@ -3104,6 +3583,14 @@ impl Designer1App {
             let mut recipe = report.recipe.clone();
             recipe.sewing_order.clear();
             self.apply_svg_recipe_edit(recipe);
+        } else if optimize_order {
+            let optimized = optimize_sewing_order(report);
+            if !optimized.is_empty() {
+                let mut recipe = report.recipe.clone();
+                recipe.sewing_order = optimized;
+                self.apply_svg_recipe_edit(recipe);
+                self.status = "Optimized sewing order to minimize jump travel".to_owned();
+            }
         } else if let Some((from, to)) = reorder {
             let mut recipe = report.recipe.clone();
             let mut ids: Vec<_> = report.elements.iter().map(|e| e.id.clone()).collect();
@@ -3234,12 +3721,25 @@ impl Designer1App {
                 ui.small(format!("{gap:.1} mm to next object"));
             }
 
-            // Thread color hex editor
+            // Thread color swatch + hex editor
             ui.horizontal(|ui| {
                 ui.label("Color");
+                let mut rgb_arr = crate::color::Rgb::parse(&self.stitcher_color_draft.1)
+                    .map(|c| [c.r, c.g, c.b])
+                    .unwrap_or([32, 32, 32]);
+                if ui.color_edit_button_srgb(&mut rgb_arr).changed() {
+                    let hex = crate::color::Rgb::new(rgb_arr[0], rgb_arr[1], rgb_arr[2]).to_hex();
+                    self.stitcher_color_draft.1 = hex.clone();
+                    if let Some(s_idx) = standalone_idx {
+                        next_recipe.extra_lettering[s_idx].color = hex;
+                    } else {
+                        ov.color = Some(hex);
+                    }
+                    changed = true;
+                }
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.stitcher_color_draft.1)
-                        .desired_width(82.0)
+                        .desired_width(78.0)
                         .hint_text("#rrggbb"),
                 );
                 if resp.changed()
@@ -3624,7 +4124,7 @@ impl Designer1App {
                             ui.label("Position X");
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut x_mm, -70.0..=70.0)
+                                    egui::Slider::new(&mut x_mm, -180.0..=180.0)
                                         .suffix(" mm")
                                         .fixed_decimals(1),
                                 )
@@ -3638,7 +4138,7 @@ impl Designer1App {
                             ui.label("Position Y");
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut y_mm, -70.0..=70.0)
+                                    egui::Slider::new(&mut y_mm, -180.0..=180.0)
                                         .suffix(" mm")
                                         .fixed_decimals(1),
                                 )
@@ -4010,12 +4510,25 @@ impl Designer1App {
                     ui.label("Replace all menus and files in this slot");
                 }
             });
+        } else if self.design.is_some() {
+            ui.add_space(6.0);
+            card_frame(theme).show(ui, |ui| {
+                ui.strong("Single-Design Upload");
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Writes the active design into Menu 1, Slot 1 of the selected Gotek slot.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
         }
 
         ui.add_space(6.0);
         self.show_gotek_slot_info(ui, theme);
 
-        if self.disk_root.is_some() {
+        if self.disk_root.is_some() || self.design.is_some() {
             ui.add_space(6.0);
             self.show_gotek_write_controls(ui);
         }
@@ -4112,9 +4625,11 @@ impl Designer1App {
                 theme,
                 slot_tag: &slot_tag,
                 stats: &canvas.stats,
+                density: &canvas.density,
                 boundaries: &canvas.boundaries,
                 estimated_seconds: canvas.metrics.total_seconds,
                 playback_speed: self.playback_speed,
+                pause_on_stop: self.pause_on_stop,
                 solo_thread: self.solo_thread,
                 thread_indices: &self.canvas_thread_indices,
                 stitch_steps: &self.stitch_steps,
@@ -4163,6 +4678,10 @@ impl Designer1App {
             }
             if let Some(speed) = action.set_speed {
                 self.playback_speed = speed;
+                self.save_settings();
+            }
+            if action.toggle_pause_on_stop {
+                self.pause_on_stop = !self.pause_on_stop;
                 self.save_settings();
             }
             if let Some(dir) = action.jump_stop {
@@ -4251,27 +4770,27 @@ impl Designer1App {
         if self.loaded_shv_path.is_some() {
             return "SHV".to_owned();
         }
-        if self.input_path.as_deref().is_some_and(is_svg_path) {
-            return "SVG".to_owned();
+        if let Some(path) = &self.input_path
+            && let Some(ext) = path.extension().and_then(|e| e.to_str())
+        {
+            return ext.to_ascii_uppercase();
         }
         "JSON".to_owned()
     }
 
     fn pick_and_load_design_file(&mut self) {
+        let mut exts: Vec<String> = Vec::with_capacity(ALL_SUPPORTED_EXTENSIONS.len() * 2);
+        for ext in ALL_SUPPORTED_EXTENSIONS {
+            exts.push((*ext).to_owned());
+            exts.push(ext.to_ascii_uppercase());
+        }
+        let ext_refs: Vec<&str> = exts.iter().map(String::as_str).collect();
         if let Some(path) = rfd::FileDialog::new()
             .set_directory(&self.last_open_dir)
-            .add_filter("Designer 1 Designs", &["svg", "SVG", "json", "shv", "SHV"])
+            .add_filter("Embroidery Designs", &ext_refs)
             .pick_file()
         {
-            let is_shv = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("shv"));
-            if is_shv {
-                self.load_shv_file(path);
-            } else {
-                self.load_source_file(path);
-            }
+            self.open_path(path);
         }
     }
 
@@ -4352,6 +4871,8 @@ impl Designer1App {
         self.disk_designs.clear();
         self.selected_disk_index = None;
         self.svg_report = None;
+        self.recipe_undo.clear();
+        self.transform = DesignTransform::default();
         self.selected_svg_element = None;
         self.hovered_svg_element = None;
         self.name_override.clear();
@@ -4394,6 +4915,8 @@ impl Designer1App {
                 self.source_snapshot.clear();
                 self.source_changed_on_disk = false;
                 self.svg_report = None;
+                self.recipe_undo.clear();
+                self.transform = DesignTransform::default();
                 self.selected_svg_element = None;
                 self.hovered_svg_element = None;
                 self.loaded_shv_path = Some(path.clone());
@@ -4401,6 +4924,7 @@ impl Designer1App {
                 self.disk_designs.clear();
                 self.selected_disk_index = None;
                 self.name_override = design.name.clone();
+                self.raw_design = Some(design.clone());
                 self.set_canvas(
                     &design,
                     design.clone(),
@@ -4481,7 +5005,10 @@ impl Designer1App {
         self.folder_snapshot.clear();
         self.folder_changed_on_disk = false;
         self.gotek_preview_source = Some((slot, entry.path.clone()));
+        self.recipe_undo.clear();
+        self.transform = DesignTransform::default();
         self.name_override = design.name.clone();
+        self.raw_design = Some(design.clone());
         self.set_canvas(
             &design,
             design.clone(),
@@ -4591,6 +5118,8 @@ impl Designer1App {
         self.source_snapshot.clear();
         self.source_changed_on_disk = false;
         self.svg_report = None;
+        self.recipe_undo.clear();
+        self.transform = DesignTransform::default();
         self.selected_svg_element = None;
         self.hovered_svg_element = None;
         self.input_path = None;
@@ -4598,6 +5127,7 @@ impl Designer1App {
         self.disk_root = None;
         self.disk_designs.clear();
         self.selected_disk_index = None;
+        self.raw_design = None;
         self.design = None;
         self.canvas = None;
         self.embroidery.invalidate();
@@ -4716,11 +5246,15 @@ impl Designer1App {
             }
             return;
         }
-        if let Some(mut design) = self.design.clone() {
+        if let Some(mut base) = self.raw_design.clone().or_else(|| self.design.clone()) {
             if !self.name_override.trim().is_empty() {
-                design.name = self.name_override.trim().to_owned();
+                base.name = self.name_override.trim().to_owned();
             }
-            match self.rebuild_from_design(design) {
+            self.raw_design = Some(base.clone());
+            match self
+                .apply_active_transform(&base)
+                .and_then(|transformed| self.rebuild_from_design(transformed))
+            {
                 Ok(()) => {
                     self.shv_texture_dirty = true;
                     self.status = "Preview updated".to_owned();
@@ -4729,6 +5263,47 @@ impl Designer1App {
                     self.error = Some(err.to_string());
                     self.status = "Rebuild failed.".to_owned();
                 }
+            }
+        }
+    }
+
+    fn apply_active_transform(&self, base: &Design) -> anyhow::Result<Design> {
+        if self.transform.is_identity() {
+            Ok(base.clone())
+        } else {
+            apply_design_transform(base, &self.transform).map(|(design, _)| design)
+        }
+    }
+
+    fn reapply_transform(&mut self) {
+        let Some(base) = self.raw_design.clone().or_else(|| self.design.clone()) else {
+            return;
+        };
+        let transformed = match self.apply_active_transform(&base) {
+            Ok(d) => d,
+            Err(err) => {
+                self.error = Some(format!("{err:#}"));
+                return;
+            }
+        };
+        let saved_visible = self.visible_stitches;
+        let was_end = saved_visible >= self.stitch_steps.len();
+        match self.rebuild_from_design(transformed.clone()) {
+            Ok(()) => {
+                if let Some(disk_idx) = self.selected_disk_index
+                    && let Some(item) = self.disk_designs.get_mut(disk_idx)
+                {
+                    item.design = transformed;
+                    self.mhv_texture_dirty = true;
+                }
+                self.shv_texture_dirty = true;
+                if !was_end {
+                    self.set_visible_stitches_manual(saved_visible.min(self.stitch_steps.len()));
+                }
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("{err:#}"));
             }
         }
     }
@@ -4755,6 +5330,14 @@ impl Designer1App {
                 format!("auto SHV #{} ({})", color.index, color.name)
             }
         };
+        if let Some(raw) = &mut self.raw_design {
+            let basting_shift = usize::from(self.transform.basting_box.is_some());
+            if let Some(raw_idx) = thread_idx.checked_sub(basting_shift)
+                && let Some(raw_thread) = raw.threads.get_mut(raw_idx)
+            {
+                *raw_thread = thread.clone();
+            }
+        }
         if let Some(disk_idx) = self.selected_disk_index
             && let Some(item) = self.disk_designs.get_mut(disk_idx)
             && let Some(slot_thread) = item.design.threads.get_mut(thread_idx)
@@ -4784,6 +5367,11 @@ impl Designer1App {
         };
         for thread in &mut design.threads {
             thread.reset_shv_override();
+        }
+        if let Some(raw) = &mut self.raw_design {
+            for thread in &mut raw.threads {
+                thread.reset_shv_override();
+            }
         }
         if let Some(disk_idx) = self.selected_disk_index
             && let Some(item) = self.disk_designs.get_mut(disk_idx)
@@ -4841,7 +5429,10 @@ impl Designer1App {
         }
 
         if let Some(mut design) = self.design.clone() {
-            design.name = effective;
+            design.name = effective.clone();
+            if let Some(raw) = &mut self.raw_design {
+                raw.name = effective;
+            }
             match self.rebuild_from_design(design) {
                 Ok(()) => {
                     self.shv_texture_dirty = true;
@@ -4928,6 +5519,10 @@ impl Designer1App {
             return;
         };
         let switching_design = self.selected_disk_index != Some(idx);
+        if switching_design {
+            self.transform = DesignTransform::default();
+            self.recipe_undo.clear();
+        }
         let mut design = item.design.clone();
         design.name = item.label.clone();
         let label = item.label.clone();
@@ -4937,8 +5532,12 @@ impl Designer1App {
         } else {
             None
         };
-        match self.rebuild_from_design(design) {
+        match self
+            .apply_active_transform(&design)
+            .and_then(|transformed| self.rebuild_from_design(transformed))
+        {
             Ok(()) => {
+                self.raw_design = Some(design);
                 self.selected_disk_index = Some(idx);
                 self.mhv_texture_dirty |= self.viewed_menu() != previous_menu;
                 self.svg_report = svg_rep;
@@ -4978,9 +5577,8 @@ impl Designer1App {
     }
 
     fn rebuild_from_path(&mut self, path: &Path) -> anyhow::Result<()> {
-        let prev_overrides: Vec<Option<u8>> = self
-            .design
-            .as_ref()
+        let prev_design = self.raw_design.as_ref().or(self.design.as_ref());
+        let prev_overrides: Vec<Option<u8>> = prev_design
             .map(|d| {
                 d.threads
                     .iter()
@@ -4989,28 +5587,50 @@ impl Designer1App {
             })
             .unwrap_or_default();
         let (mut design, maybe_svg_report) = if is_svg_path(path) {
-            let report = compile_svg_file(path, &self.load_options(), None)?;
+            let mut report = compile_svg_file(path, &self.load_options(), None)?;
+            // Preserve manual SHV overrides by originating element ID when live-reloading SVG.
+            if let (Some(prev), Some(prev_d)) = (&self.svg_report, prev_design) {
+                let by_id: HashMap<_, _> = prev
+                    .elements
+                    .iter()
+                    .filter_map(|el| {
+                        let thread = prev_d.threads.get(el.thread_stop?)?;
+                        thread
+                            .has_shv_override()
+                            .then(|| (el.id.as_str(), thread.shv_color().index))
+                    })
+                    .collect();
+                for el in &report.elements {
+                    if let Some(stop) = el.thread_stop
+                        && let Some(&idx) = by_id.get(el.id.as_str())
+                        && let Some(thread) = report.design.threads.get_mut(stop)
+                        && let Some(updated) = thread.with_shv_override(idx)
+                    {
+                        *thread = updated;
+                    }
+                }
+            }
             (report.design.clone(), Some(report))
         } else {
-            (
-                crate::svg::load_design_source_file(path, &self.load_options())?,
-                None,
-            )
-        };
-        for (thread, maybe_override) in design.threads.iter_mut().zip(prev_overrides.into_iter()) {
-            if let Some(shv_idx) = maybe_override
-                && let Some(updated) = thread.with_shv_override(shv_idx)
-            {
-                *thread = updated;
+            let mut d = crate::svg::load_design_source_file(path, &self.load_options())?;
+            for (thread, maybe_override) in d.threads.iter_mut().zip(prev_overrides.into_iter()) {
+                if let Some(shv_idx) = maybe_override
+                    && let Some(updated) = thread.with_shv_override(shv_idx)
+                {
+                    *thread = updated;
+                }
             }
-        }
+            (d, None)
+        };
         if self.name_override.trim().is_empty() {
             self.name_override = design.name.clone();
         } else {
             design.name = self.name_override.trim().to_owned();
         }
 
-        self.rebuild_from_design(design)?;
+        self.raw_design = Some(design.clone());
+        let transformed = self.apply_active_transform(&design)?;
+        self.rebuild_from_design(transformed)?;
         self.svg_report = maybe_svg_report;
         if let Some(rep) = &self.svg_report {
             let still_exists = self
@@ -5042,10 +5662,12 @@ impl Designer1App {
             stats: source.stats(),
             metrics: source.stitch_metrics(),
             preflight: source.preflight(),
+            density: DensityMap::from_design(source),
             boundaries: color_stop_boundaries(&steps),
         });
         self.canvas_thread_indices = thread_indices;
         self.visible_stitches = steps.len();
+        self.play_stitch_cursor = steps.len() as f64;
         self.stitch_steps = steps;
     }
 
@@ -5187,7 +5809,8 @@ impl Designer1App {
             if path.extension().is_none() {
                 path.set_extension("svg");
             }
-            let svg = render_sew_out_sheet_svg(design, self.report.as_ref());
+            let svg =
+                render_sew_out_sheet_svg_with_brand(design, self.report.as_ref(), self.thread_brand);
             match fs::write(&path, svg) {
                 Ok(()) => {
                     if let Some(parent) = path.parent() {
@@ -5199,6 +5822,86 @@ impl Designer1App {
                 Err(err) => {
                     self.error = Some(format!("Failed to write {}: {err}", path.display()));
                 }
+            }
+        }
+    }
+
+    fn export_external_format(&mut self, format: EmbroideryFormat) {
+        let Some(design) = self.design.clone() else {
+            self.error = Some("Load a design before exporting.".to_owned());
+            return;
+        };
+        let base_name = self.effective_export_base_name(&design);
+        let ext = format.extension();
+        let default_name = format!("{base_name}.{ext}");
+        let filter_name = format.label();
+        let upper_ext = ext.to_ascii_uppercase();
+        if let Some(mut path) = rfd::FileDialog::new()
+            .set_directory(&self.last_open_dir)
+            .add_filter(filter_name, &[ext, upper_ext.as_str()])
+            .set_file_name(&default_name)
+            .save_file()
+        {
+            if path.extension().is_none() {
+                path.set_extension(ext);
+            }
+            let result = match format {
+                EmbroideryFormat::Dst => write_dst(&design),
+                EmbroideryFormat::Pes => write_pes(&design),
+                EmbroideryFormat::Json => write_inkstitch_json(&design).map(String::into_bytes),
+                _ => Err(anyhow::anyhow!("unsupported export format {}", format.label())),
+            };
+            match result.and_then(|bytes| fs::write(&path, bytes).map_err(anyhow::Error::from)) {
+                Ok(()) => {
+                    if let Some(parent) = path.parent() {
+                        self.remember_open_dir(parent);
+                    }
+                    self.status = format!("Exported {}", path.display());
+                    self.error = None;
+                }
+                Err(err) => {
+                    self.error = Some(format!("Failed to export {}: {err:#}", path.display()));
+                }
+            }
+        }
+    }
+
+    fn export_3d_png(&mut self) {
+        let Some(canvas) = &self.canvas else {
+            self.error = Some("Load a design before exporting a 3D render.".to_owned());
+            return;
+        };
+        let base_name = self.effective_export_base_name(&canvas.design);
+        let default_name = format!("{base_name}-3d.png");
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_directory(&self.last_open_dir)
+            .add_filter("PNG Image", &["png", "PNG"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("png");
+        }
+        let design = canvas.design.clone();
+        let steps = self.stitch_steps.clone();
+        let thread_indices = self.canvas_thread_indices.clone();
+        let visible = self.visible_stitches;
+        match self
+            .embroidery
+            .export_png(&design, &steps, &thread_indices, visible, 1600, 1200)
+            .and_then(|bytes| fs::write(&path, bytes).map_err(anyhow::Error::from))
+        {
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    self.remember_open_dir(parent);
+                }
+                self.status = format!("Exported 3D studio render {}", path.display());
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("3D PNG export failed: {err:#}"));
             }
         }
     }
@@ -5516,20 +6219,37 @@ impl Designer1App {
     }
 
     fn can_write_gotek_slot(&self) -> bool {
-        self.disk_root.is_some()
-            && !self.gotek_scope_designs().is_empty()
-            && self.current_gotek_device().is_some()
-            && self.gotek_write_job.is_none()
-            && (self.gotek_export_mode.menu_index().is_none()
-                || self
-                    .gotek_slot_inspection
-                    .as_ref()
-                    .is_some_and(|inspection| {
-                        inspection.designer1_disk
-                            && inspection.slot == self.gotek_slot
-                            && self.current_gotek_device().as_deref()
-                                == Some(inspection.device.as_path())
-                    }))
+        if self.current_gotek_device().is_none() || self.gotek_write_job.is_some() {
+            return false;
+        }
+        if self.disk_root.is_some() {
+            !self.gotek_scope_designs().is_empty()
+                && (self.gotek_export_mode.menu_index().is_none()
+                    || self
+                        .gotek_slot_inspection
+                        .as_ref()
+                        .is_some_and(|inspection| {
+                            inspection.designer1_disk
+                                && inspection.slot == self.gotek_slot
+                                && self.current_gotek_device().as_deref()
+                                    == Some(inspection.device.as_path())
+                        }))
+        } else {
+            self.design.is_some()
+        }
+    }
+
+    fn gotek_expected_labels(&self) -> Vec<String> {
+        if self.disk_root.is_some() {
+            self.gotek_scope_designs()
+                .iter()
+                .map(|design| design.label.clone())
+                .collect()
+        } else if let Some(design) = &self.design {
+            vec![self.effective_export_base_name(design)]
+        } else {
+            Vec::new()
+        }
     }
 
     fn gotek_write_warning(&self) -> Option<String> {
@@ -5548,12 +6268,12 @@ impl Designer1App {
                 self.gotek_slot
             ));
         }
-        let expected: Vec<String> = self
-            .gotek_scope_designs()
-            .iter()
-            .map(|design| design.label.clone())
-            .collect();
-        let target_menu = self.gotek_export_mode.menu_index();
+        let expected = self.gotek_expected_labels();
+        let target_menu = if self.disk_root.is_some() {
+            self.gotek_export_mode.menu_index()
+        } else {
+            None
+        };
         let existing = if let Some(menu_index) = target_menu {
             inspection
                 .menu(menu_index)
@@ -5575,15 +6295,21 @@ impl Designer1App {
 
     fn request_gotek_write(&mut self) {
         self.error = None;
-        if self.disk_root.is_none() {
-            self.error = Some("Open a disk root folder first.".to_owned());
+        if self.disk_root.is_none() && self.design.is_none() {
+            self.error = Some("Load a design or open a disk folder first.".to_owned());
             return;
         }
         let Some(device) = self.current_gotek_device() else {
             self.error = Some("Enter a Gotek device path or bank file.".to_owned());
             return;
         };
-        if let Some(menu) = self.gotek_export_mode.menu_index()
+        let effective_mode = if self.disk_root.is_some() {
+            self.gotek_export_mode
+        } else {
+            GotekExportMode::SingleMenu
+        };
+        if self.disk_root.is_some()
+            && let Some(menu) = effective_mode.menu_index()
             && self.gotek_scope_designs().is_empty()
         {
             self.error = Some(format!("This folder has no designs for Menu {menu}."));
@@ -5600,23 +6326,39 @@ impl Designer1App {
             self.gotek_pending_confirm = Some(PendingGotekConfirm {
                 device,
                 slot: self.gotek_slot,
-                mode: self.gotek_export_mode,
+                mode: effective_mode,
                 warning,
             });
             self.status = "Confirm overwrite in the Gotek inspector.".to_owned();
             return;
         }
-        self.start_gotek_write_job_for(device, self.gotek_slot, self.gotek_export_mode);
+        self.start_gotek_write_job_for(device, self.gotek_slot, effective_mode);
     }
 
     fn start_gotek_write_job_for(&mut self, device: PathBuf, slot: u16, mode: GotekExportMode) {
         self.error = None;
-        let Some(root) = self.disk_root.clone() else {
-            self.error = Some("Open a disk root folder first.".to_owned());
+        let options = self.disk_options();
+        let (root, temp_stage_dir, disk_designs) = if let Some(root) = self.disk_root.clone() {
+            (root, None, self.gotek_scope_designs().to_vec())
+        } else if let Some(design) = self.design.clone() {
+            let label = self.effective_export_base_name(&design);
+            let source = self
+                .input_path
+                .clone()
+                .or_else(|| self.loaded_shv_path.clone())
+                .unwrap_or_else(|| PathBuf::from(format!("{label}.shv")));
+            let stage_dir = temp_gotek_stage_dir(slot);
+            let single = DiskDesignInput {
+                slot: 1,
+                source,
+                label,
+                design,
+            };
+            (stage_dir.clone(), Some(stage_dir), vec![single])
+        } else {
+            self.error = Some("Load a design or open a disk folder first.".to_owned());
             return;
         };
-        let options = self.disk_options();
-        let disk_designs = self.gotek_scope_designs().to_vec();
         let inspection = self.gotek_slot_inspection.clone();
         let image = temp_gotek_image_path(slot);
         let (tx, rx) = mpsc::channel();
@@ -5635,6 +6377,9 @@ impl Designer1App {
                     fraction: 0.25,
                     message: "Building SHV/MHV image…".to_owned(),
                 });
+                if let Some(stage) = &temp_stage_dir {
+                    fs::create_dir_all(stage)?;
+                }
                 match mode.menu_index() {
                     None => {
                         let export = export_disk_from_designs(&root, &disk_designs, &options)?;
@@ -5689,6 +6434,9 @@ impl Designer1App {
 
             let outcome = run_write().map_err(|err| format!("{err:#}"));
             let _ = fs::remove_file(&image);
+            if let Some(stage) = &temp_stage_dir {
+                let _ = fs::remove_dir_all(stage);
+            }
             let _ = tx.send(GotekWriteUpdate::Finished(outcome));
         });
     }
@@ -5727,12 +6475,12 @@ impl Designer1App {
     }
 
     fn show_gotek_slot_info(&mut self, ui: &mut egui::Ui, theme: &StudioTheme) {
-        let expected = self
-            .gotek_scope_designs()
-            .iter()
-            .map(|design| design.label.clone())
-            .collect::<Vec<_>>();
-        let target_menu = self.gotek_export_mode.menu_index();
+        let expected = self.gotek_expected_labels();
+        let target_menu = if self.disk_root.is_some() {
+            self.gotek_export_mode.menu_index()
+        } else {
+            None
+        };
         let selected_device = self.current_gotek_device();
         let mut return_to_folder = false;
         let mut preview_request: Option<(PathBuf, u16, SlotDesignFile)> = None;
@@ -6306,15 +7054,11 @@ fn snapshot_folder_design_files(root: &Path) -> Vec<FolderFileSnapshot> {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.to_ascii_lowercase().ends_with(".d1.toml"));
-        let is_json = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
         let is_svg = path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-        if !(is_json || is_svg || is_d1_toml) {
+        if !(is_supported_design_path(&path) || is_d1_toml) {
             continue;
         }
         if is_svg && is_generated_preview_svg_file(&path) {
@@ -6574,6 +7318,27 @@ impl GuiSettings {
                         settings.cloth_color = rgb;
                     }
                 }
+                "fabric_material" => {
+                    if let Some(parsed) = parse_toml_string(val)
+                        && let Ok(mat) = parsed.parse::<FabricMaterial>()
+                    {
+                        settings.fabric_material = mat;
+                    }
+                }
+                "thread_finish" => {
+                    if let Some(parsed) = parse_toml_string(val)
+                        && let Ok(fin) = parsed.parse::<ThreadFinish>()
+                    {
+                        settings.thread_finish = fin;
+                    }
+                }
+                "thread_brand" => {
+                    if let Some(parsed) = parse_toml_string(val)
+                        && let Ok(brand) = parsed.parse::<ThreadBrand>()
+                    {
+                        settings.thread_brand = brand;
+                    }
+                }
                 "auto_reload_folder" => {
                     if let Some(b) = parse_toml_bool(val) {
                         settings.auto_reload_folder = b;
@@ -6589,6 +7354,11 @@ impl GuiSettings {
                         && let Some(speed) = PlaybackSpeed::parse(&parsed)
                     {
                         settings.playback_speed = speed;
+                    }
+                }
+                "pause_on_stop" => {
+                    if let Some(b) = parse_toml_bool(val) {
+                        settings.pause_on_stop = b;
                     }
                 }
                 "recent_paths" => {
@@ -6641,6 +7411,18 @@ impl GuiSettings {
         ));
         out.push_str(&format!("cloth_color = \"{}\"\n", self.cloth_color));
         out.push_str(&format!(
+            "fabric_material = \"{}\"\n",
+            fabric_material_key(self.fabric_material)
+        ));
+        out.push_str(&format!(
+            "thread_finish = \"{}\"\n",
+            thread_finish_key(self.thread_finish)
+        ));
+        out.push_str(&format!(
+            "thread_brand = \"{}\"\n",
+            self.thread_brand.slug()
+        ));
+        out.push_str(&format!(
             "auto_reload_folder = {}\n",
             self.auto_reload_folder
         ));
@@ -6649,6 +7431,7 @@ impl GuiSettings {
             "playback_speed = \"{}\"\n",
             self.playback_speed.label()
         ));
+        out.push_str(&format!("pause_on_stop = {}\n", self.pause_on_stop));
         out.push_str("recent_paths = [\n");
         for recent in self.recent_paths.iter().take(MAX_RECENT_PATHS) {
             out.push_str(&format!(
@@ -6748,6 +7531,25 @@ fn escape_toml_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+fn fabric_material_key(material: FabricMaterial) -> &'static str {
+    match material {
+        FabricMaterial::Linen => "linen",
+        FabricMaterial::Denim => "denim",
+        FabricMaterial::Terry => "terry",
+        FabricMaterial::Velvet => "velvet",
+        FabricMaterial::Canvas => "canvas",
+    }
+}
+
+fn thread_finish_key(finish: ThreadFinish) -> &'static str {
+    match finish {
+        ThreadFinish::Rayon => "rayon",
+        ThreadFinish::Polyester => "polyester",
+        ThreadFinish::Cotton => "cotton",
+        ThreadFinish::Metallic => "metallic",
+    }
+}
+
 fn temp_gotek_image_path(slot: u16) -> PathBuf {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6755,6 +7557,17 @@ fn temp_gotek_image_path(slot: u16) -> PathBuf {
         .unwrap_or_default();
     std::env::temp_dir().join(format!(
         "designer1-gotek-slot-{slot:03}-{}-{nonce}.img",
+        std::process::id()
+    ))
+}
+
+fn temp_gotek_stage_dir(slot: u16) -> PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    std::env::temp_dir().join(format!(
+        "designer1-gotek-stage-{slot:03}-{}-{nonce}",
         std::process::id()
     ))
 }
@@ -6769,6 +7582,8 @@ struct PathView {
     hoop_preset: HoopPreset,
     zoom: f32,
     pan: Vec2,
+    pending_focus_mm: Option<(f32, f32)>,
+    focus_marker: Option<(f32, f32, Instant)>,
 }
 
 impl Default for PathView {
@@ -6782,6 +7597,8 @@ impl Default for PathView {
             hoop_preset: HoopPreset::Standard100,
             zoom: 1.0,
             pan: Vec2::ZERO,
+            pending_focus_mm: None,
+            focus_marker: None,
         }
     }
 }
@@ -6885,9 +7702,11 @@ struct CanvasViewParams<'a> {
     theme: &'a StudioTheme,
     slot_tag: &'a str,
     stats: &'a DesignStats,
+    density: &'a DensityMap,
     boundaries: &'a [ColorStopBoundary],
     estimated_seconds: f64,
     playback_speed: PlaybackSpeed,
+    pause_on_stop: bool,
     solo_thread: Option<usize>,
     thread_indices: &'a [usize],
     stitch_steps: &'a [ShvStep],
@@ -6906,6 +7725,7 @@ struct CanvasAction {
     hover_mm: Option<(f32, f32)>,
     jump_stop: Option<isize>,
     set_speed: Option<PlaybackSpeed>,
+    toggle_pause_on_stop: bool,
     clicked_svg_element: Option<String>,
     route_target: Option<crate::svg::ElementOverride>,
 }
@@ -6970,11 +7790,9 @@ fn draw_route_handles(
     map: impl Fn(i32, i32) -> Pos2,
     unmap: impl Fn(Pos2) -> [f32; 2],
 ) {
-    let Some(report) = params.routing_report else {
-        return;
-    };
     let rect = response.rect;
-    if response.clicked()
+    if !params.svg_elements.is_empty()
+        && response.clicked()
         && let Some(pos) = response.interact_pointer_pos()
         && rect.contains(pos)
     {
@@ -6997,6 +7815,10 @@ fn draw_route_handles(
             action.clicked_svg_element = Some(id.to_owned());
         }
     }
+
+    let Some(report) = params.routing_report else {
+        return;
+    };
 
     let Some((index, el)) = report
         .elements
@@ -7177,8 +7999,6 @@ fn draw_design_path(
     let fit_scale = ((rect.width() - 2.0 * pad) / span_x)
         .min((rect.height() - 2.0 * pad) / span_y)
         .max(0.01);
-    let scale = fit_scale * *zoom;
-    let center = rect.center() + *pan;
     let design_center_x = if path.hoop_preset.dimensions_mm().is_some() {
         0.0
     } else {
@@ -7189,6 +8009,19 @@ fn draw_design_path(
     } else {
         (stats.bottom + stats.top) as f32 / 2.0
     };
+    if let Some((fx_mm, fy_mm)) = path.pending_focus_mm.take() {
+        let target_zoom = (*zoom).max(4.0).clamp(1.0, 12.0);
+        *zoom = target_zoom;
+        let target_scale = fit_scale * target_zoom;
+        let fx_u = fx_mm * 10.0;
+        let fy_u = fy_mm * 10.0;
+        *pan = Vec2::new(
+            -(fx_u - design_center_x) * target_scale,
+            (fy_u - design_center_y) * target_scale,
+        );
+    }
+    let scale = fit_scale * *zoom;
+    let center = rect.center() + *pan;
 
     let map = |x: i32, y: i32| -> Pos2 {
         Pos2::new(
@@ -7326,16 +8159,22 @@ fn draw_design_path(
             .is_some_and(|solo| params.thread_indices.get(thread_index) != Some(&solo))
     };
     let use_4bpp = path.color_mode == CanvasColorMode::Machine4Bpp;
-    let heatmap = path.color_mode == CanvasColorMode::LengthHeatmap;
+    let length_heatmap = path.color_mode == CanvasColorMode::LengthHeatmap;
+    let density_heatmap = path.color_mode == CanvasColorMode::DensityHeatmap;
     let stitch_width = (scale * 0.45).clamp(1.15, 3.6);
-    let draw_needle_dots = scale >= 2.2;
+    let draw_needle_dots = scale >= 2.2 && !density_heatmap;
     let depth_alpha = if path.backdrop == CanvasBackdrop::LinenLight {
         26
     } else {
         42
     };
-    let mut current_color =
-        effective_canvas_thread_color(design, thread_index, use_4bpp, thread_dimmed(thread_index));
+    let cull_rect = rect.expand(12.0);
+    let mut current_color = effective_canvas_thread_color(
+        design,
+        thread_index,
+        use_4bpp,
+        density_heatmap || thread_dimmed(thread_index),
+    );
 
     // During resize, batch flat stitches into one mesh. The settled frame
     // restores antialiasing, shadows and needle dots.
@@ -7352,13 +8191,17 @@ fn draw_design_path(
             StitchCommand::Jump | StitchCommand::Trim => {
                 let pos = map(p.x, p.y);
                 needle_pos = Some(pos);
-                if path.show_jumps {
+                if path.show_jumps && !density_heatmap {
                     let jump_alpha = if thread_dimmed(thread_index) { 70 } else { 220 };
                     let jump_col = Color32::from_rgba_unmultiplied(210, 42, 42, jump_alpha);
-                    if let Some(prev_pos) = prev {
+                    if let Some(prev_pos) = prev
+                        && (cull_rect.contains(prev_pos) || cull_rect.contains(pos))
+                    {
                         draw_dotted_line(&painter, prev_pos, pos, Stroke::new(1.0_f32, jump_col));
                     }
-                    painter.circle_filled(pos, 1.5, jump_col);
+                    if cull_rect.contains(pos) {
+                        painter.circle_filled(pos, 1.5, jump_col);
+                    }
                 }
                 prev = Some(pos);
                 prev_logic = Some((p.x, p.y));
@@ -7366,49 +8209,63 @@ fn draw_design_path(
             StitchCommand::Stitch => {
                 let pos = map(p.x, p.y);
                 needle_pos = Some(pos);
-                let dimmed = thread_dimmed(thread_index);
-                let seg_color = if heatmap {
-                    let len_mm = prev_logic.map_or(0.0, |(px, py)| {
-                        ((p.x - px) as f32).hypot((p.y - py) as f32) * 0.1
-                    });
-                    heatmap_color(len_mm, dimmed)
-                } else {
-                    current_color
-                };
-                if let (Some(mesh), Some(start)) = (&mut batch, prev) {
-                    let normal = (pos - start).normalized().rot90() * (0.5 * stitch_width);
-                    let base = mesh.vertices.len() as u32;
-                    for corner in [start - normal, start + normal, pos + normal, pos - normal] {
-                        mesh.colored_vertex(corner, seg_color);
+                let dimmed = density_heatmap || thread_dimmed(thread_index);
+                let visible_seg = prev
+                    .map(|s| {
+                        let min_x = s.x.min(pos.x);
+                        let max_x = s.x.max(pos.x);
+                        let min_y = s.y.min(pos.y);
+                        let max_y = s.y.max(pos.y);
+                        max_x >= cull_rect.left()
+                            && min_x <= cull_rect.right()
+                            && max_y >= cull_rect.top()
+                            && min_y <= cull_rect.bottom()
+                    })
+                    .unwrap_or_else(|| cull_rect.contains(pos));
+                if visible_seg {
+                    let seg_color = if length_heatmap {
+                        let len_mm = prev_logic.map_or(0.0, |(px, py)| {
+                            ((p.x - px) as f32).hypot((p.y - py) as f32) * 0.1
+                        });
+                        heatmap_color(len_mm, dimmed)
+                    } else {
+                        current_color
+                    };
+                    if let (Some(mesh), Some(start)) = (&mut batch, prev) {
+                        let normal = (pos - start).normalized().rot90() * (0.5 * stitch_width);
+                        let base = mesh.vertices.len() as u32;
+                        for corner in [start - normal, start + normal, pos + normal, pos - normal] {
+                            mesh.colored_vertex(corner, seg_color);
+                        }
+                        mesh.add_triangle(base, base + 1, base + 2);
+                        mesh.add_triangle(base, base + 2, base + 3);
+                    } else if let Some(prev_pos) = prev {
+                        if !dimmed && stitch_width >= 1.5 {
+                            painter.line_segment(
+                                [prev_pos + Vec2::new(0.0, 0.7), pos + Vec2::new(0.0, 0.7)],
+                                Stroke::new(
+                                    stitch_width,
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, depth_alpha),
+                                ),
+                            );
+                        }
+                        painter.line_segment([prev_pos, pos], Stroke::new(stitch_width, seg_color));
+                    } else {
+                        painter.circle_filled(pos, (stitch_width * 0.9).max(1.5), seg_color);
                     }
-                    mesh.add_triangle(base, base + 1, base + 2);
-                    mesh.add_triangle(base, base + 2, base + 3);
-                } else if let Some(prev_pos) = prev {
-                    if !dimmed && stitch_width >= 1.5 {
-                        painter.line_segment(
-                            [prev_pos + Vec2::new(0.0, 0.7), pos + Vec2::new(0.0, 0.7)],
-                            Stroke::new(
-                                stitch_width,
-                                Color32::from_rgba_unmultiplied(0, 0, 0, depth_alpha),
+                    if batch.is_none() && draw_needle_dots && !dimmed {
+                        let dot_alpha = 180;
+                        painter.circle_filled(
+                            pos,
+                            (stitch_width * 0.42).clamp(1.1, 2.0),
+                            Color32::from_rgba_unmultiplied(
+                                seg_color.r(),
+                                seg_color.g(),
+                                seg_color.b(),
+                                dot_alpha,
                             ),
                         );
                     }
-                    painter.line_segment([prev_pos, pos], Stroke::new(stitch_width, seg_color));
-                } else {
-                    painter.circle_filled(pos, (stitch_width * 0.9).max(1.5), seg_color);
-                }
-                if batch.is_none() && draw_needle_dots && !dimmed {
-                    let dot_alpha = 180;
-                    painter.circle_filled(
-                        pos,
-                        (stitch_width * 0.42).clamp(1.1, 2.0),
-                        Color32::from_rgba_unmultiplied(
-                            seg_color.r(),
-                            seg_color.g(),
-                            seg_color.b(),
-                            dot_alpha,
-                        ),
-                    );
                 }
                 prev = Some(pos);
                 prev_logic = Some((p.x, p.y));
@@ -7419,7 +8276,7 @@ fn draw_design_path(
                     design,
                     thread_index,
                     use_4bpp,
-                    thread_dimmed(thread_index),
+                    density_heatmap || thread_dimmed(thread_index),
                 );
                 prev = None;
                 prev_logic = None;
@@ -7433,6 +8290,35 @@ fn draw_design_path(
 
     if let Some(mesh) = batch {
         painter.add(mesh);
+    }
+
+    if density_heatmap {
+        let dark_bg = path.backdrop == CanvasBackdrop::DarkSlate;
+        density_view::draw_density_heatmap(&painter, rect, params.density, dark_bg, &|x_mm, y_mm| {
+            Pos2::new(
+                center.x + (x_mm * 10.0 - design_center_x) * scale,
+                center.y - (y_mm * 10.0 - design_center_y) * scale,
+            )
+        });
+    }
+
+    // Pulsing crosshair when locating a preflight issue
+    if let Some((fx_mm, fy_mm, started)) = path.focus_marker {
+        let elapsed = started.elapsed().as_secs_f32();
+        if elapsed < 2.6 {
+            let pulse = 1.0 - (elapsed / 2.6);
+            let ring_r = 10.0 + (elapsed * 18.0) % 16.0;
+            let fpos = Pos2::new(
+                center.x + (fx_mm * 10.0 - design_center_x) * scale,
+                center.y - (fy_mm * 10.0 - design_center_y) * scale,
+            );
+            let col = params.theme.accent_fill.gamma_multiply(pulse.clamp(0.25, 1.0));
+            painter.circle_stroke(fpos, ring_r, Stroke::new(2.2, col));
+            painter.circle_stroke(fpos, 5.0, Stroke::new(2.0, Color32::WHITE));
+            ui.ctx().request_repaint();
+        } else {
+            path.focus_marker = None;
+        }
     }
 
     if visible_stitches < stitch_steps.len()
@@ -7543,6 +8429,7 @@ fn draw_canvas(
             ui,
             &response,
             design,
+            path.hoop_preset,
             stacked,
             *visible_stitches,
             params,
@@ -7707,10 +8594,18 @@ fn draw_canvas(
                                         ui.close();
                                     }
                                 }
+                                ui.separator();
+                                let mut pause_stop = params.pause_on_stop;
+                                if ui
+                                    .checkbox(&mut pause_stop, "Pause at color stops")
+                                    .changed()
+                                {
+                                    action.toggle_pause_on_stop = true;
+                                }
                             },
                         )
                         .response
-                        .on_hover_text("Stitch animation speed");
+                        .on_hover_text("Stitch animation speed & stop behavior");
 
                         if ui
                             .add_enabled(
@@ -7783,7 +8678,7 @@ fn draw_canvas(
         scrubber.response.rect.top() - 6.0
     };
 
-    // Bottom-left heatmap legend when stitch length heatmap is active
+    // Bottom-left heatmap legend when length or density heatmap is active
     if !embroidery.enabled && path.color_mode == CanvasColorMode::LengthHeatmap {
         egui::Area::new(ui.id().with("canvas_heatmap_legend"))
             .order(egui::Order::Middle)
@@ -7808,6 +8703,15 @@ fn draw_canvas(
                     });
                 });
             });
+    } else if !embroidery.enabled && path.color_mode == CanvasColorMode::DensityHeatmap {
+        density_view::draw_density_legend(
+            ui,
+            params.theme,
+            rect,
+            legend_bottom,
+            params.density,
+            path.backdrop == CanvasBackdrop::DarkSlate,
+        );
     }
     action
 }
@@ -7848,7 +8752,7 @@ fn effective_canvas_thread_color(
     let base = if use_4bpp {
         mhv_preview_color(quantized_thread_index(design, thread_index))
     } else {
-        thread_color(design, thread_index, false)
+        thread_color(design, thread_index, true)
     };
     if dimmed {
         Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 38)
@@ -8141,7 +9045,7 @@ mod tests {
         assert!(!active(660.0, 0.20));
     }
 
-    fn sample_design(name: &str, max_abs_coord: i32) -> Design {
+    pub(super) fn sample_design(name: &str, max_abs_coord: i32) -> Design {
         Design {
             name: name.to_owned(),
             threads: vec![Thread::from_parts(
@@ -8603,9 +9507,13 @@ mod tests {
             dark_mode: false,
             canvas_backdrop: CanvasBackdrop::DarkSlate,
             cloth_color: Rgb::new(32, 58, 96),
+            fabric_material: FabricMaterial::Denim,
+            thread_finish: ThreadFinish::Metallic,
+            thread_brand: ThreadBrand::Isacord,
             auto_reload_folder: true,
             live_watch: false,
             playback_speed: PlaybackSpeed::Fast4x,
+            pause_on_stop: true,
             recent_paths: vec![
                 PathBuf::from(r#"/tmp/folder "two""#),
                 PathBuf::from("/tmp/design.shv"),
@@ -8631,9 +9539,13 @@ mod tests {
             dark_mode: false,
             canvas_backdrop: CanvasBackdrop::MachineAmber,
             cloth_color: Rgb::new(182, 6, 93),
+            fabric_material: FabricMaterial::Terry,
+            thread_finish: ThreadFinish::Cotton,
+            thread_brand: ThreadBrand::MadeiraRayon,
             auto_reload_folder: true,
             live_watch: false,
             playback_speed: PlaybackSpeed::Fast2x,
+            pause_on_stop: true,
             recent_paths: vec![PathBuf::from("/tmp/recent.json")],
         };
         full.save_to(&settings_path).unwrap();
@@ -9125,5 +10037,88 @@ mod tests {
         assert_eq!(saved.extra_lettering.len(), 1);
         let shv = app.shv_bytes.as_ref().unwrap();
         assert!(validate_generated_shv(shv).is_ok());
+    }
+
+    #[test]
+    fn studio_supports_external_formats_transforms_density_undo_and_single_gotek() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Export a sample design to .pes and open it directly in Designer 1 Studio.
+        let mut wide = sample_design("Banner", 100);
+        wide.points = vec![
+            crate::model::StitchPoint { x: -900, y: 0, command: StitchCommand::Jump },
+            crate::model::StitchPoint { x: -900, y: -200, command: StitchCommand::Stitch },
+            crate::model::StitchPoint { x: 900, y: -200, command: StitchCommand::Stitch },
+            crate::model::StitchPoint { x: 900, y: 200, command: StitchCommand::Stitch },
+            crate::model::StitchPoint { x: -900, y: 200, command: StitchCommand::Stitch },
+            crate::model::StitchPoint { x: -900, y: 0, command: StitchCommand::End },
+        ];
+        let pes_path = dir.path().join("banner.pes");
+        fs::write(&pes_path, write_pes(&wide).unwrap()).unwrap();
+
+        let mut app = Designer1App::default();
+        app.open_path(pes_path);
+        assert!(app.error.is_none(), "PES load error: {:?}", app.error);
+        assert_eq!(app.active_slot_badge(), "PES");
+        assert!(app.design.is_some());
+
+        // Non-destructive 90° rotation + basting box works on external formats and SHV.
+        let before_stops = app.design.as_ref().unwrap().threads.len();
+        app.transform.rotate_deg = 90.0;
+        app.transform.basting_box = Some(crate::transform::BastingBoxOptions::default());
+        app.reapply_transform();
+        assert!(app.error.is_none(), "transform error: {:?}", app.error);
+        let after = app.design.as_ref().unwrap();
+        assert_eq!(after.threads.len(), before_stops + 1);
+        assert!(after.stats().height > after.stats().width);
+        assert!(validate_generated_shv(app.shv_bytes.as_ref().unwrap()).is_ok());
+
+        // Direct single-design Gotek write becomes ready when a bank image is selected.
+        let bank_path = dir.path().join("bank.img");
+        fs::write(&bank_path, vec![0u8; 1_572_864]).unwrap();
+        app.gotek_device_path = bank_path.display().to_string();
+        assert!(app.can_write_gotek_slot());
+
+        // Density heatmap + commercial thread brand UI renders cleanly across all narrow widths.
+        app.thread_brand = ThreadBrand::Isacord;
+        app.path_view.color_mode = CanvasColorMode::DensityHeatmap;
+        check_narrow_layout(&mut app);
+
+        // 2. Stitcher Undo / Redo + Remove Overlaps.
+        let svg_path = dir.path().join("overlap.svg");
+        fs::write(
+            &svg_path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="50mm" viewBox="0 0 50 50">
+              <rect id="bg" x="5" y="5" width="40" height="40" fill="#1e3a8a" />
+              <rect id="fg" x="15" y="15" width="20" height="20" fill="#ef4444" />
+            </svg>"##,
+        )
+        .unwrap();
+        app.open_path(svg_path);
+        assert!(!app.recipe_undo.can_undo());
+        let initial_stitches = app.design.as_ref().unwrap().stats().stitches;
+
+        let mut recipe = app.svg_report.as_ref().unwrap().recipe.clone();
+        recipe.remove_overlaps = true;
+        app.apply_svg_recipe_edit(recipe);
+        assert!(app.recipe_undo.can_undo());
+        let reduced_stitches = app.design.as_ref().unwrap().stats().stitches;
+        assert!(
+            reduced_stitches < initial_stitches,
+            "remove_overlaps should reduce stitch count: {reduced_stitches} vs {initial_stitches}"
+        );
+
+        app.undo_svg_recipe();
+        assert!(app.recipe_undo.can_redo());
+        assert_eq!(
+            app.design.as_ref().unwrap().stats().stitches,
+            initial_stitches
+        );
+
+        app.redo_svg_recipe();
+        assert_eq!(
+            app.design.as_ref().unwrap().stats().stitches,
+            reduced_stitches
+        );
     }
 }

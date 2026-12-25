@@ -379,6 +379,10 @@ const fn default_underpath_routing() -> bool {
     true
 }
 
+const fn default_overlap_margin_mm() -> f64 {
+    0.4
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SvgStitchRecipe {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -393,6 +397,12 @@ pub struct SvgStitchRecipe {
     pub min_stitch_mm: f64,
     #[serde(default = "default_underpath_routing")]
     pub underpath_routing: bool,
+    /// Subtract subsequent opaque tatami fills from earlier tatami fills to prevent dense buildup.
+    #[serde(default)]
+    pub remove_overlaps: bool,
+    /// Overlap margin (mm) retained around knockout boundaries so pull doesn't open fabric gaps.
+    #[serde(default = "default_overlap_margin_mm")]
+    pub overlap_margin_mm: f64,
     #[serde(default)]
     pub elements: BTreeMap<String, ElementOverride>,
     #[serde(default)]
@@ -408,6 +418,8 @@ impl Default for SvgStitchRecipe {
             trim_distance_mm: default_trim_distance_mm(),
             min_stitch_mm: default_min_stitch_mm(),
             underpath_routing: default_underpath_routing(),
+            remove_overlaps: false,
+            overlap_margin_mm: default_overlap_margin_mm(),
             elements: BTreeMap::new(),
             extra_lettering: Vec::new(),
         }
@@ -426,6 +438,8 @@ impl SvgStitchRecipe {
             && (self.trim_distance_mm - default_trim_distance_mm()).abs() < 1e-6
             && (self.min_stitch_mm - default_min_stitch_mm()).abs() < 1e-6
             && self.underpath_routing == default_underpath_routing()
+            && !self.remove_overlaps
+            && (self.overlap_margin_mm - default_overlap_margin_mm()).abs() < 1e-6
             && self.elements.values().all(ElementOverride::is_empty)
             && self.extra_lettering.is_empty()
     }
@@ -563,6 +577,11 @@ impl SvgCompileReport {
             // Continuous drags need only the selected object and its neighbors'
             // routing hints. A manual entry supersedes the incoming hint.
             let (start_hint, end_hint) = self.hints[index];
+            let covers = if self.recipe.remove_overlaps && item.effective_kind == StitchKindChoice::Tatami {
+                collect_later_tatami_covers(&self.plan.items[index + 1..])
+            } else {
+                Vec::new()
+            };
             let moves = digitize_element(
                 &item.element,
                 item.effective_kind,
@@ -573,6 +592,8 @@ impl SvgCompileReport {
                 self.recipe.underpath_routing,
                 start_hint,
                 end_hint,
+                &covers,
+                self.recipe.overlap_margin_mm,
                 &mut Vec::new(),
             );
             let moves = sanitize_element_moves(moves, self.plan.min_stitch_mm);
@@ -607,19 +628,18 @@ pub fn load_svg_design_file(path: impl AsRef<Path>, options: &LoadOptions) -> Re
     Ok(compile_svg_file(path, options, None)?.design)
 }
 
-/// Load a design from `.svg`, `.json` (Ink/Stitch), or `.shv`.
+/// Load a design from `.svg`, `.json` (Ink/Stitch), `.shv`, `.pes`, `.dst`, `.vp3`, `.jef`, or `.exp`.
 pub fn load_design_source_file(path: impl AsRef<Path>, options: &LoadOptions) -> Result<Design> {
     let path = path.as_ref();
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("svg") => load_svg_design_file(path, options),
-        Some("shv") => {
+    match crate::formats::EmbroideryFormat::from_path(path) {
+        Some(crate::formats::EmbroideryFormat::Svg) => load_svg_design_file(path, options),
+        Some(crate::formats::EmbroideryFormat::Shv) => {
             let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
             let (design, _) = crate::shv::design_from_shv(&bytes)?;
-            Ok(design)
+            crate::formats::apply_load_options(design, options)
+        }
+        Some(fmt) if fmt.is_external_stitch_format() => {
+            crate::formats::load_external_stitch_file(path, options)
         }
         _ => crate::inkstitch::load_inkstitch_json_file(path, options),
     }
@@ -1009,7 +1029,7 @@ fn emit_plan(
                 };
                 if needs_color_change && active_has_stitches {
                     if recipe.tie_off_locks {
-                        emit_tie_off(&mut raw_moves);
+                        cumulative_drawn += emit_tie_off(&mut raw_moves);
                     }
                     let cc_pos = cur_pos.unwrap_or(Pt::new(0.0, 0.0));
                     raw_moves.push(RawStreamMove {
@@ -1042,12 +1062,14 @@ fn emit_plan(
                                 continue;
                             }
                             let want_trim = matches!(am.mv, EmittedMove::Trim(_));
-                            if recipe.tie_off_locks
-                                && active_has_stitches
-                                && !first_batch_stitch
-                                && want_trim
-                            {
-                                emit_tie_off(&mut raw_moves);
+                            // SHV emits `80 03` trim before both Jump and Trim moves, so lock before either.
+                            if recipe.tie_off_locks && active_has_stitches && !first_batch_stitch {
+                                let added = emit_tie_off(&mut raw_moves);
+                                cumulative_drawn += added;
+                                counts[local_k] += added;
+                                if added > 0 {
+                                    last_drawn[local_k] = Some(cumulative_drawn);
+                                }
                             }
                             let cmd = if want_trim {
                                 StitchCommand::Trim
@@ -1089,7 +1111,7 @@ fn emit_plan(
                                     let d = prev.dist(p);
                                     if first_batch_stitch && d > trim_distance_mm {
                                         if recipe.tie_off_locks && active_has_stitches {
-                                            emit_tie_off(&mut raw_moves);
+                                            cumulative_drawn += emit_tie_off(&mut raw_moves);
                                         }
                                         raw_moves.push(RawStreamMove {
                                             pos: p,
@@ -1221,6 +1243,11 @@ fn emit_plan(
                 None
             };
             hints[idx] = (item_start_hint, item_end_hint);
+            let covers = if recipe.remove_overlaps && item.effective_kind == StitchKindChoice::Tatami {
+                collect_later_tatami_covers(&work_items[idx + 1..])
+            } else {
+                Vec::new()
+            };
             digitize_element(
                 &item.element,
                 item.effective_kind,
@@ -1231,6 +1258,8 @@ fn emit_plan(
                 recipe.underpath_routing,
                 item_start_hint,
                 item_end_hint,
+                &covers,
+                recipe.overlap_margin_mm,
                 &mut warnings,
             )
         };
@@ -1284,7 +1313,7 @@ fn emit_plan(
 
         if needs_color_change && active_has_stitches {
             if recipe.tie_off_locks {
-                emit_tie_off(&mut raw_moves);
+                cumulative_drawn += emit_tie_off(&mut raw_moves);
             }
             let cc_pos = cur_pos.unwrap_or(Pt::new(0.0, 0.0));
             raw_moves.push(RawStreamMove {
@@ -1312,9 +1341,9 @@ fn emit_plan(
                         continue;
                     }
                     let want_trim = matches!(mv, EmittedMove::Trim(_));
-                    if recipe.tie_off_locks && active_has_stitches && !first_elem_stitch && want_trim
-                    {
-                        emit_tie_off(&mut raw_moves);
+                    // SHV emits `80 03` trim before both Jump and Trim moves, so lock before either.
+                    if recipe.tie_off_locks && active_has_stitches && !first_elem_stitch {
+                        cumulative_drawn += emit_tie_off(&mut raw_moves);
                     }
                     let cmd = if want_trim {
                         StitchCommand::Trim
@@ -1350,7 +1379,7 @@ fn emit_plan(
                             let d = prev.dist(p);
                             if first_elem_stitch && d > trim_distance_mm {
                                 if recipe.tie_off_locks && active_has_stitches {
-                                    emit_tie_off(&mut raw_moves);
+                                    cumulative_drawn += emit_tie_off(&mut raw_moves);
                                 }
                                 raw_moves.push(RawStreamMove {
                                     pos: p,
@@ -1438,7 +1467,7 @@ fn emit_plan(
     }
 
     if recipe.tie_off_locks && active_has_stitches {
-        emit_tie_off(&mut raw_moves);
+        let _ = emit_tie_off(&mut raw_moves);
     }
     let end_pos = cur_pos.unwrap_or(Pt::new(0.0, 0.0));
     raw_moves.push(RawStreamMove {
@@ -1728,6 +1757,127 @@ fn prepare_item_satin_columns(
     }
 }
 
+fn collect_later_tatami_covers(later: &[PlannedItem]) -> Vec<tatami::CoverMask> {
+    later
+        .iter()
+        .filter(|it| it.effective_kind == StitchKindChoice::Tatami && !it.element.subpaths_mm.is_empty())
+        .map(|it| tatami::CoverMask {
+            rings: it.element.subpaths_mm.clone(),
+            fill_rule: it.element.fill_rule,
+        })
+        .collect()
+}
+
+/// Compute a jump-minimized sewing order across elements in `report`.
+///
+/// Groups sewn elements by Designer 1 SHV color (preserving first-seen color layering order)
+/// and runs nearest-neighbor + 2-opt spatial refinement within each color group to reduce
+/// hoop travel and trims. Unsewn/guide elements remain at the end.
+pub fn optimize_sewing_order(report: &SvgCompileReport) -> Vec<String> {
+    let mut color_groups: Vec<(u8, Vec<usize>)> = Vec::new();
+    let mut unsewn: Vec<usize> = Vec::new();
+
+    for (idx, el) in report.elements.iter().enumerate() {
+        if !el.effective_kind.is_sewn() || el.stitch_count == 0 {
+            unsewn.push(idx);
+            continue;
+        }
+        let rgb = Rgb::parse(&el.color_hex).unwrap_or(Rgb::new(0, 0, 0));
+        let shv_idx = crate::color::nearest_shv_color(rgb).index;
+        if let Some((_, group)) = color_groups.iter_mut().find(|(c, _)| *c == shv_idx) {
+            group.push(idx);
+        } else {
+            color_groups.push((shv_idx, vec![idx]));
+        }
+    }
+
+    let center_of = |idx: usize| -> (f64, f64) {
+        if let Some([l, b, r, t]) = report.elements[idx].bounds_units {
+            ((l + r) as f64 * 0.05, (b + t) as f64 * 0.05)
+        } else {
+            (0.0, 0.0)
+        }
+    };
+    let dist_between = |a: usize, b: usize| -> f64 {
+        let ca = center_of(a);
+        let cb = center_of(b);
+        (ca.0 - cb.0).hypot(ca.1 - cb.1)
+    };
+
+    let mut ordered_ids = Vec::with_capacity(report.elements.len());
+    let mut last_pos = (0.0_f64, 0.0_f64);
+
+    for (_, group) in color_groups {
+        if group.len() <= 1 {
+            for idx in group {
+                last_pos = center_of(idx);
+                ordered_ids.push(report.elements[idx].id.clone());
+            }
+            continue;
+        }
+        // Nearest-neighbor seed starting closest to `last_pos`.
+        let mut remaining = group;
+        let mut tour = Vec::with_capacity(remaining.len());
+        let first_pos = (0..remaining.len())
+            .min_by(|&a, &b| {
+                let ca = center_of(remaining[a]);
+                let cb = center_of(remaining[b]);
+                let da = (ca.0 - last_pos.0).hypot(ca.1 - last_pos.1);
+                let db = (cb.0 - last_pos.0).hypot(cb.1 - last_pos.1);
+                da.total_cmp(&db)
+            })
+            .unwrap_or(0);
+        tour.push(remaining.swap_remove(first_pos));
+        while !remaining.is_empty() {
+            let cur = *tour.last().unwrap();
+            let best_i = (0..remaining.len())
+                .min_by(|&a, &b| dist_between(cur, remaining[a]).total_cmp(&dist_between(cur, remaining[b])))
+                .unwrap_or(0);
+            tour.push(remaining.swap_remove(best_i));
+        }
+        // 2-opt refinement pass.
+        if tour.len() >= 4 {
+            let mut improved = true;
+            let mut passes = 0;
+            while improved && passes < 16 {
+                improved = false;
+                passes += 1;
+                for i in 0..(tour.len() - 2) {
+                    for j in (i + 2)..tour.len() {
+                        let before = dist_between(tour[i], tour[i + 1])
+                            + if j + 1 < tour.len() {
+                                dist_between(tour[j], tour[j + 1])
+                            } else {
+                                0.0
+                            };
+                        let after = dist_between(tour[i], tour[j])
+                            + if j + 1 < tour.len() {
+                                dist_between(tour[i + 1], tour[j + 1])
+                            } else {
+                                0.0
+                            };
+                        if after + 0.05 < before {
+                            tour[i + 1..=j].reverse();
+                            improved = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(&end_idx) = tour.last() {
+            last_pos = center_of(end_idx);
+        }
+        for idx in tour {
+            ordered_ids.push(report.elements[idx].id.clone());
+        }
+    }
+
+    for idx in unsewn {
+        ordered_ids.push(report.elements[idx].id.clone());
+    }
+    ordered_ids
+}
+
 #[allow(clippy::too_many_arguments)]
 fn digitize_element(
     el: &ParsedElement,
@@ -1739,6 +1889,8 @@ fn digitize_element(
     underpath_routing: bool,
     start_hint: Option<Pt>,
     end_hint: Option<Pt>,
+    covers: &[tatami::CoverMask],
+    overlap_margin_mm: f64,
     warnings: &mut Vec<String>,
 ) -> Vec<EmittedMove> {
     let pinned_start = ov.and_then(|o| o.start_mm).map(|[x, y]| Pt::new(x, y));
@@ -1845,7 +1997,7 @@ fn digitize_element(
                 .or(inline.pull_compensation_mm)
                 .unwrap_or(0.10)
                 .clamp(0.0, 1.0);
-            tatami::generate_tatami(
+            tatami::generate_tatami_with_covers(
                 &el.subpaths_mm,
                 el.fill_rule,
                 angle_deg,
@@ -1859,6 +2011,8 @@ fn digitize_element(
                 pinned_start.or(start_hint),
                 pinned_end.or(end_hint),
                 pinned_start.is_some(),
+                covers,
+                overlap_margin_mm,
             )
         }
         StitchKindChoice::SatinColumn => {
@@ -2037,6 +2191,18 @@ struct RawStreamMove {
 }
 
 fn emit_tie_in(stream: &mut Vec<RawStreamMove>, start: Pt, next_hint: Pt) -> usize {
+    let mut added = 0;
+    // After a mid-stream Jump/Trim, ensure the needle anchors at `start` before locking.
+    let needs_anchor = stream
+        .last()
+        .is_some_and(|m| !matches!(m.command, StitchCommand::Stitch));
+    if needs_anchor {
+        stream.push(RawStreamMove {
+            pos: start,
+            command: StitchCommand::Stitch,
+        });
+        added += 1;
+    }
     let dir = next_hint.sub(start).normalized_or(Pt::new(1.0, 0.0));
     let p1 = start.add(dir.scale(0.42));
     stream.push(RawStreamMove {
@@ -2047,15 +2213,15 @@ fn emit_tie_in(stream: &mut Vec<RawStreamMove>, start: Pt, next_hint: Pt) -> usi
         pos: start,
         command: StitchCommand::Stitch,
     });
-    2
+    added + 2
 }
 
-fn emit_tie_off(stream: &mut Vec<RawStreamMove>) {
+fn emit_tie_off(stream: &mut Vec<RawStreamMove>) -> usize {
     let Some(last) = stream.last().cloned() else {
-        return;
+        return 0;
     };
     if !matches!(last.command, StitchCommand::Stitch) {
-        return;
+        return 0;
     }
     let prev_stitch = stream
         .iter()
@@ -2074,6 +2240,7 @@ fn emit_tie_off(stream: &mut Vec<RawStreamMove>) {
         pos: last.pos,
         command: StitchCommand::Stitch,
     });
+    2
 }
 
 // ---------------------------------------------------------------------------
@@ -2744,5 +2911,69 @@ mod tests {
         );
         let shv = build_shv(&routed.design, &ShvOptions::default()).unwrap();
         validate_generated_shv(&shv).unwrap();
+    }
+
+    #[test]
+    fn parses_css_style_blocks_and_splits_dual_fill_and_stroke_elements() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="80mm" viewBox="0 0 80 80">
+          <style>
+            .badge { fill: royalblue; stroke: crimson; stroke-width: 2; }
+          </style>
+          <rect id="shield" class="badge" x="15" y="15" width="50" height="50"/>
+        </svg>"##;
+        let report = compile_svg_str(svg, "css_badge", &LoadOptions::default(), &SvgStitchRecipe::default()).unwrap();
+        assert_eq!(report.elements.len(), 2);
+        assert_eq!(report.elements[0].id, "shield");
+        assert_eq!(report.elements[0].effective_kind, StitchKindChoice::Tatami);
+        assert_eq!(report.elements[0].color_hex, "#4169e1");
+        assert_eq!(report.elements[1].id, "shield__stroke");
+        assert_eq!(report.elements[1].effective_kind, StitchKindChoice::SatinLine);
+        assert_eq!(report.elements[1].color_hex, "#dc143c");
+    }
+
+    #[test]
+    fn tatami_overlap_removal_cuts_stitches_and_overlap_area_and_validates_shv() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="80mm" viewBox="0 0 80 80">
+          <rect id="bg" x="10" y="10" width="60" height="60" fill="#0e5fbb" stroke="none"/>
+          <rect id="fg" x="22" y="22" width="36" height="36" fill="#f20000" stroke="none"/>
+        </svg>"##;
+        let opts = LoadOptions::default();
+        let baseline = compile_svg_str(svg, "layered", &opts, &SvgStitchRecipe::default()).unwrap();
+        let knocked_recipe = SvgStitchRecipe {
+            remove_overlaps: true,
+            ..Default::default()
+        };
+        let knocked = compile_svg_str(svg, "layered", &opts, &knocked_recipe).unwrap();
+
+        let base_bg = baseline.elements[0].stitch_count;
+        let knock_bg = knocked.elements[0].stitch_count;
+        assert!(
+            knock_bg < (base_bg * 85) / 100,
+            "expected overlap removal to reduce background stitches significantly: {base_bg} -> {knock_bg}"
+        );
+        assert!(
+            knocked.design.preflight().multi_stop_overlap_mm2
+                < baseline.design.preflight().multi_stop_overlap_mm2 * 0.5
+        );
+        let shv = crate::shv::build_shv(&knocked.design, &crate::shv::ShvOptions::default()).unwrap();
+        crate::shv::validate_generated_shv(&shv).unwrap();
+    }
+
+    #[test]
+    fn optimize_sewing_order_groups_colors_and_reduces_zigzag_travel() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">
+          <rect id="a" x="5" y="5" width="8" height="8" fill="#0e5fbb" stroke="none"/>
+          <rect id="b" x="85" y="85" width="8" height="8" fill="#0e5fbb" stroke="none"/>
+          <rect id="c" x="15" y="10" width="8" height="8" fill="#0e5fbb" stroke="none"/>
+          <rect id="d" x="75" y="80" width="8" height="8" fill="#0e5fbb" stroke="none"/>
+        </svg>"##;
+        let opts = LoadOptions::default();
+        let report = compile_svg_str(svg, "opt", &opts, &SvgStitchRecipe::default()).unwrap();
+        let order = optimize_sewing_order(&report);
+        assert_eq!(order.len(), 4);
+        // Should visit (a, c) consecutively and (d, b) consecutively rather than zig-zagging.
+        let pos = |id: &str| order.iter().position(|x| x == id).unwrap();
+        assert_eq!((pos("a") as isize - pos("c") as isize).abs(), 1);
+        assert_eq!((pos("b") as isize - pos("d") as isize).abs(), 1);
     }
 }

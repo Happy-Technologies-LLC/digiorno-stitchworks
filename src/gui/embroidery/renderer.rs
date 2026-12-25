@@ -4,6 +4,7 @@ use super::{
     View,
     scene::{Scene, Stitch},
 };
+use anyhow::{Context, Result, bail};
 use eframe::{
     egui_wgpu::RenderState,
     wgpu::{self, util::DeviceExt},
@@ -11,8 +12,8 @@ use eframe::{
 use egui::{Rect, TextureId, Vec2};
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-// The contact shadow pass samples the visible thread height in millimetres.
-const HEIGHT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+// R16Float avoids 8-bit height banding on multi-layer crossings while remaining core WebGPU.
+const HEIGHT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
 struct Geometry {
@@ -36,7 +37,10 @@ pub(super) struct Renderer {
 
 impl Renderer {
     pub fn new(gpu: &RenderState) -> Self {
-        let device = &gpu.device;
+        Self::from_device(&gpu.device)
+    }
+
+    pub fn from_device(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("embroidery.wgsl"));
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Embroidery view"),
@@ -162,6 +166,15 @@ impl Renderer {
         radius: f32,
         build: impl FnOnce() -> Scene,
     ) -> Rect {
+        self.prepare_on_device(&gpu.device, radius, build)
+    }
+
+    pub fn prepare_on_device(
+        &mut self,
+        device: &wgpu::Device,
+        radius: f32,
+        build: impl FnOnce() -> Scene,
+    ) -> Rect {
         if self
             .last_frame
             .is_some_and(|(view, _)| view.radius != radius)
@@ -175,13 +188,11 @@ impl Renderer {
                 Geometry {
                     bounds: scene.bounds,
                     counts: scene.counts,
-                    instances: gpu
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("Top stitches"),
-                            contents: bytemuck::cast_slice(&scene.stitches),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        }),
+                    instances: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Top stitches"),
+                        contents: bytemuck::cast_slice(&scene.stitches),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
                 }
             })
             .bounds
@@ -189,56 +200,41 @@ impl Renderer {
 
     pub fn cached_frame(&self, view: View, visible: usize) -> Option<(TextureId, View)> {
         let (old, count) = self.last_frame?;
-        let same_content =
-            old == View {
+        let same_content = old
+            == View {
                 focus: old.focus,
                 half_extent: old.half_extent,
                 ..view
-            } && self.geometry.as_ref()?.counts[visible] == count;
+            }
+            && self.geometry.as_ref()?.counts[visible] == count;
         same_content.then_some((self.target.as_ref()?.id, old))
     }
 
-    pub fn draw(
-        &mut self,
-        gpu: &RenderState,
-        pixels: Vec2,
+    #[allow(clippy::too_many_arguments)]
+    fn encode_passes(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: [u32; 2],
+        color_view: &wgpu::TextureView,
+        height_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        shadow_inputs: &wgpu::BindGroup,
         view: View,
-        visible: usize,
-    ) -> TextureId {
+        count: u32,
+    ) -> wgpu::CommandEncoder {
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&view));
         let geometry = self.geometry.as_ref().unwrap();
-        let count = geometry.counts[visible];
-        let size = target_size(pixels, gpu.device.limits().max_texture_dimension_2d);
-        if self
-            .target
-            .as_ref()
-            .is_none_or(|target| target.size != size)
-        {
-            self.target = Some(Target::new(gpu, size, &self.uniform, &self.shadows));
-            self.last_frame = None;
-        }
-        let target = self.target.as_ref().unwrap();
-        if self.last_frame == Some((view, count)) {
-            return target.id;
-        }
-        self.last_frame = Some((view, count));
-        gpu.queue
-            .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&view));
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Embroidery"),
                 color_attachments: &[
-                    Some(attachment(
-                        &target.color,
-                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    )),
-                    Some(attachment(
-                        &target.height,
-                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    )),
+                    Some(attachment(color_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK))),
+                    Some(attachment(height_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK))),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &target.depth,
+                    view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Discard,
@@ -267,15 +263,172 @@ impl Renderer {
         if count > 0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Contact shadows"),
-                color_attachments: &[Some(attachment(&target.color, wgpu::LoadOp::Load))],
+                color_attachments: &[Some(attachment(color_view, wgpu::LoadOp::Load))],
                 ..Default::default()
             });
-            pass.set_bind_group(0, &target.shadow_inputs, &[]);
+            pass.set_bind_group(0, shadow_inputs, &[]);
             pass.set_pipeline(&self.shadows);
             pass.draw(0..3, 0..1);
         }
+        encoder
+    }
+
+    pub fn draw(
+        &mut self,
+        gpu: &RenderState,
+        pixels: Vec2,
+        view: View,
+        visible: usize,
+    ) -> TextureId {
+        let count = self.geometry.as_ref().unwrap().counts[visible];
+        let size = target_size(pixels, gpu.device.limits().max_texture_dimension_2d);
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|target| target.size != size)
+        {
+            self.target = Some(Target::new(gpu, size, &self.uniform, &self.shadows));
+            self.last_frame = None;
+        }
+        let target = self.target.as_ref().unwrap();
+        if self.last_frame == Some((view, count)) {
+            return target.id;
+        }
+        self.last_frame = Some((view, count));
+        let encoder = self.encode_passes(
+            &gpu.device,
+            &gpu.queue,
+            size,
+            &target.color,
+            &target.height,
+            &target.depth,
+            &target.shadow_inputs,
+            view,
+            count,
+        );
         gpu.queue.submit([encoder.finish()]);
         target.id
+    }
+
+    /// Render an arbitrary-resolution offscreen RGBA image (`width * height * 4` bytes)
+    /// for PNG mockup export from either the live GUI device or a headless CLI device.
+    pub fn render_offscreen_rgba(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        view: View,
+        visible: usize,
+    ) -> Result<Vec<u8>> {
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            bail!("3D render size {width}×{height} exceeds device limit {max_dim}");
+        }
+        let geometry = self
+            .geometry
+            .as_ref()
+            .context("3D scene geometry was not prepared before rendering")?;
+        let count = geometry.counts[visible.min(geometry.counts.len().saturating_sub(1))];
+
+        let make_tex = |format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Embroidery offscreen"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+                view_formats: &[],
+            })
+        };
+        let color_tex = make_tex(COLOR, wgpu::TextureUsages::COPY_SRC);
+        let color_view = color_tex.create_view(&Default::default());
+        let height_tex = make_tex(HEIGHT, wgpu::TextureUsages::TEXTURE_BINDING);
+        let height_view = height_tex.create_view(&Default::default());
+        let depth_tex = make_tex(DEPTH, wgpu::TextureUsages::empty());
+        let depth_view = depth_tex.create_view(&Default::default());
+        let shadow_inputs = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Offscreen contact shadows"),
+            layout: &self.shadows.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&height_view),
+                },
+            ],
+        });
+
+        let mut encoder = self.encode_passes(
+            device,
+            queue,
+            [width, height],
+            &color_view,
+            &height_view,
+            &depth_view,
+            &shadow_inputs,
+            view,
+            count,
+        );
+
+        let unpadded_row = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = unpadded_row.div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3D PNG readback"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            color_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| anyhow::anyhow!("GPU poll failed: {e:?}"))?;
+        rx.recv()
+            .context("receiving GPU readback status")?
+            .map_err(|e| anyhow::anyhow!("mapping GPU readback buffer failed: {e:?}"))?;
+
+        let mapped = readback.slice(..).get_mapped_range();
+        let mut rgba = Vec::with_capacity((unpadded_row * height) as usize);
+        for row in 0..height as usize {
+            let start = row * padded_row as usize;
+            rgba.extend_from_slice(&mapped[start..start + unpadded_row as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(rgba)
     }
 }
 
@@ -432,6 +585,9 @@ fn later_fill_covers_higher_underlay_only_at_the_crossing() {
         radius: 0.18,
         light: [0.8, 0.0, 0.6],
         solo: u32::MAX,
+        fabric: 0,
+        finish: 0,
+        _pad: [0; 2],
     };
     renderer.draw(&gpu, Vec2::splat(32.0), view, 2);
     let target = renderer.target.as_ref().unwrap();
@@ -501,7 +657,7 @@ fn near_thread_occludes_later_thread_when_viewed_from_the_side() {
                 source_thread: 0,
             },
             Stitch {
-                ends: [-1.0, 0.21, 1.0, 0.21],
+                ends: [0.0 - 1.0, 0.21, 1.0, 0.21],
                 lift: [0.0; 3],
                 color: [0, 0, 255, 255],
                 source_thread: 1,
@@ -519,6 +675,9 @@ fn near_thread_occludes_later_thread_when_viewed_from_the_side() {
             radius: 0.18,
             light: [0.8, 0.0, 0.6],
             solo: u32::MAX,
+            fabric: 0,
+            finish: 0,
+            _pad: [0; 2],
         };
         // Check each thread alone first to prove both cover this pixel.
         for (solo, red) in [(0, true), (1, false), (u32::MAX, direction > 0.0)] {

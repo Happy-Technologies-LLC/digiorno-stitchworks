@@ -5,6 +5,14 @@ use crate::svg::{
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 
+/// Subsequent opaque tatami fill polygon used for automatic overlap knockout.
+#[derive(Debug, Clone)]
+pub(crate) struct CoverMask {
+    pub rings: Vec<Vec<Pt>>,
+    pub fill_rule: FillRule,
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_tatami(
     subpaths: &[Vec<Pt>],
@@ -21,6 +29,43 @@ pub(crate) fn generate_tatami(
     end_hint: Option<Pt>,
     pin_start: bool,
 ) -> Vec<EmittedMove> {
+    generate_tatami_with_covers(
+        subpaths,
+        fill_rule,
+        angle_deg,
+        row_spacing_mm,
+        stitch_length_mm,
+        pull_comp_mm,
+        underlay,
+        min_stitch_mm,
+        trim_distance_mm,
+        underpath,
+        start_hint,
+        end_hint,
+        pin_start,
+        &[],
+        0.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_tatami_with_covers(
+    subpaths: &[Vec<Pt>],
+    fill_rule: FillRule,
+    angle_deg: f64,
+    row_spacing_mm: f64,
+    stitch_length_mm: f64,
+    pull_comp_mm: f64,
+    underlay: UnderlayMode,
+    min_stitch_mm: f64,
+    trim_distance_mm: f64,
+    underpath: bool,
+    start_hint: Option<Pt>,
+    end_hint: Option<Pt>,
+    pin_start: bool,
+    covers: &[CoverMask],
+    overlap_margin_mm: f64,
+) -> Vec<EmittedMove> {
     let clean_rings = normalize_rings(subpaths);
     if clean_rings.is_empty() {
         return Vec::new();
@@ -31,6 +76,20 @@ pub(crate) fn generate_tatami(
         .iter()
         .map(|ring| ring.iter().map(|p| p.rot_rad(-angle_rad)).collect())
         .collect();
+    let rot_covers: Vec<CoverMask> = covers
+        .iter()
+        .filter_map(|c| {
+            let rings: Vec<Vec<Pt>> = normalize_rings(&c.rings)
+                .into_iter()
+                .map(|r| r.into_iter().map(|p| p.rot_rad(-angle_rad)).collect())
+                .collect();
+            (!rings.is_empty()).then_some(CoverMask {
+                rings,
+                fill_rule: c.fill_rule,
+            })
+        })
+        .collect();
+    let margin = overlap_margin_mm.clamp(0.0, 2.0);
     let rot_start_hint = start_hint.map(|p| p.rot_rad(-angle_rad));
     let rot_end_hint = end_hint.map(|p| p.rot_rad(-angle_rad));
 
@@ -66,6 +125,8 @@ pub(crate) fn generate_tatami(
         underpath,
         rot_start_hint,
         pin_start,
+        &rot_covers,
+        margin,
         &mut moves,
     );
 
@@ -87,6 +148,8 @@ pub(crate) fn generate_tatami(
         top_start_hint,
         rot_end_hint,
         pin_start && last_underlay.is_none(),
+        &rot_covers,
+        margin,
     );
     if !moves.is_empty()
         && let Some(first_top) = top_moves.iter().find_map(|m| match m {
@@ -134,6 +197,8 @@ fn emit_tatami_underlay(
     underpath: bool,
     rot_start_hint: Option<Pt>,
     pin_start: bool,
+    rot_covers: &[CoverMask],
+    overlap_margin_mm: f64,
     moves: &mut Vec<EmittedMove>,
 ) {
     let total_area: f64 = rot_rings.iter().map(|r| signed_area(r).abs()).sum();
@@ -191,6 +256,9 @@ fn emit_tatami_underlay(
                     moves.push(EmittedMove::Trim(sampled[0]));
                 }
                 for &p in &sampled {
+                    if !rot_covers.is_empty() && point_deep_inside_covers(p, rot_covers, overlap_margin_mm) {
+                        continue;
+                    }
                     moves.push(EmittedMove::Stitch(p));
                 }
                 last_pt = sampled.last().copied();
@@ -202,6 +270,17 @@ fn emit_tatami_underlay(
         let cross_rot: Vec<Vec<Pt>> = rot_rings
             .iter()
             .map(|r| r.iter().map(|p| Pt::new(p.y, -p.x)).collect())
+            .collect();
+        let cross_covers: Vec<CoverMask> = rot_covers
+            .iter()
+            .map(|c| CoverMask {
+                rings: c
+                    .rings
+                    .iter()
+                    .map(|r| r.iter().map(|p| Pt::new(p.y, -p.x)).collect())
+                    .collect(),
+                fill_rule: c.fill_rule,
+            })
             .collect();
         let cross_start_hint = last_pt.or(rot_start_hint).map(|p| Pt::new(p.y, -p.x));
         let cross_moves = generate_tatami_pass(
@@ -216,6 +295,8 @@ fn emit_tatami_underlay(
             cross_start_hint,
             None,
             pin_start && last_pt.is_none(),
+            &cross_covers,
+            overlap_margin_mm,
         );
         if !moves.is_empty()
             && let Some(first_pt) = cross_moves.iter().find_map(|m| match m {
@@ -322,6 +403,8 @@ fn generate_tatami_pass(
     start_hint: Option<Pt>,
     end_hint: Option<Pt>,
     pin_start: bool,
+    covers: &[CoverMask],
+    overlap_margin_mm: f64,
 ) -> Vec<EmittedMove> {
     let mut y_min = f64::INFINITY;
     let mut y_max = f64::NEG_INFINITY;
@@ -339,7 +422,10 @@ fn generate_tatami_pass(
     let mut y = y_min + 0.5 * row_spacing_mm;
     let mut row_idx = 0usize;
     while y < y_max - 0.1 * row_spacing_mm {
-        let segs = slice_rings_at_y(rings, y, fill_rule, pull_comp_mm);
+        let mut segs = slice_rings_at_y(rings, y, fill_rule, pull_comp_mm);
+        if !covers.is_empty() && !segs.is_empty() {
+            segs = subtract_cover_masks_at_y(segs, y, covers, overlap_margin_mm);
+        }
         if !segs.is_empty() {
             scanline_rows.push((row_idx, y, segs));
         }
@@ -574,6 +660,99 @@ fn slice_rings_at_y(
     }
 
     merged
+}
+
+fn point_deep_inside_covers(p: Pt, covers: &[CoverMask], margin_mm: f64) -> bool {
+    let m = margin_mm.max(0.05);
+    covers.iter().any(|c| {
+        point_in_fill(p, &c.rings, c.fill_rule)
+            && point_in_fill(Pt::new(p.x - m, p.y), &c.rings, c.fill_rule)
+            && point_in_fill(Pt::new(p.x + m, p.y), &c.rings, c.fill_rule)
+            && point_in_fill(Pt::new(p.x, p.y - m), &c.rings, c.fill_rule)
+            && point_in_fill(Pt::new(p.x, p.y + m), &c.rings, c.fill_rule)
+    })
+}
+
+fn slice_raw_intervals(rings: &[Vec<Pt>], y: f64, fill_rule: FillRule) -> Vec<(f64, f64)> {
+    slice_rings_at_y(rings, y, fill_rule, 0.0)
+        .into_iter()
+        .map(|s| (s.x_l, s.x_r))
+        .collect()
+}
+
+fn intersect_intervals(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for &(al, ar) in a {
+        for &(bl, br) in b {
+            let l = al.max(bl);
+            let r = ar.min(br);
+            if r - l > 0.05 {
+                out.push((l, r));
+            }
+        }
+    }
+    out
+}
+
+/// Subtract subsequent opaque tatami fills from `segs`, eroded inward by `margin_mm`
+/// in both X and Y so upper layers cleanly overlap the knockout boundary without fabric gaps.
+fn subtract_cover_masks_at_y(
+    mut segs: Vec<ScanSegment>,
+    y: f64,
+    covers: &[CoverMask],
+    margin_mm: f64,
+) -> Vec<ScanSegment> {
+    let mut cut_intervals: Vec<(f64, f64)> = Vec::new();
+    for cover in covers {
+        let mid = slice_raw_intervals(&cover.rings, y, cover.fill_rule);
+        if mid.is_empty() {
+            continue;
+        }
+        let eroded_y = if margin_mm > 1e-4 {
+            let lo = slice_raw_intervals(&cover.rings, y - margin_mm, cover.fill_rule);
+            let hi = slice_raw_intervals(&cover.rings, y + margin_mm, cover.fill_rule);
+            intersect_intervals(&intersect_intervals(&mid, &lo), &hi)
+        } else {
+            mid
+        };
+        for (l, r) in eroded_y {
+            let cl = l + margin_mm;
+            let cr = r - margin_mm;
+            if cr - cl > 0.15 {
+                cut_intervals.push((cl, cr));
+            }
+        }
+    }
+    if cut_intervals.is_empty() {
+        return segs;
+    }
+
+    for (cl, cr) in cut_intervals {
+        let mut next = Vec::with_capacity(segs.len());
+        for seg in segs {
+            if cr <= seg.x_l + 1e-6 || cl >= seg.x_r - 1e-6 {
+                next.push(seg);
+                continue;
+            }
+            if cl - seg.x_l >= 0.30 {
+                let mut left = seg;
+                left.x_r = cl;
+                left.hit_r.x_raw = cl;
+                next.push(left);
+            }
+            if seg.x_r - cr >= 0.30 {
+                let mut right = seg;
+                right.x_l = cr;
+                right.hit_l.x_raw = cr;
+                next.push(right);
+            }
+        }
+        segs = next;
+        if segs.is_empty() {
+            break;
+        }
+    }
+    segs
 }
 
 fn build_monotone_sections(rows: &[(usize, f64, Vec<ScanSegment>)]) -> Vec<TatamiSection> {

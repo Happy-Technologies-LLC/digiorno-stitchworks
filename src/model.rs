@@ -437,28 +437,70 @@ impl Design {
         let fits_mega_150x360 =
             stats.left >= -750 && stats.right <= 750 && stats.bottom >= -1800 && stats.top <= 1800;
 
-        let recommended_hoop = if fits_standard_100 {
-            Some("100x100".to_owned())
-        } else if fits_large_150x240 {
+        // Check whether rotating 90° improves hoop fit (common for landscape designs on the 150×240 hoop).
+        let rot_fits_large =
+            stats.bottom >= -750 && stats.top <= 750 && stats.left >= -1200 && stats.right <= 1200;
+        let rot_fits_mega =
+            stats.bottom >= -750 && stats.top <= 750 && stats.left >= -1800 && stats.right <= 1800;
+        let fits_rotated_90_hoop = if !fits_large_150x240 && rot_fits_large {
             Some("150x240".to_owned())
-        } else if fits_mega_150x360 {
+        } else if !fits_mega_150x360 && rot_fits_mega {
             Some("150x360".to_owned())
         } else {
             None
         };
 
+        let (recommended_hoop, hoop_margin_mm) = if fits_standard_100 {
+            let margin = [500 - stats.right, stats.left + 500, 500 - stats.top, stats.bottom + 500]
+                .into_iter()
+                .min()
+                .unwrap_or(0) as f64
+                * 0.1;
+            (Some("100x100".to_owned()), Some(margin))
+        } else if fits_large_150x240 {
+            let margin = [
+                750 - stats.right,
+                stats.left + 750,
+                1200 - stats.top,
+                stats.bottom + 1200,
+            ]
+            .into_iter()
+            .min()
+            .unwrap_or(0) as f64
+                * 0.1;
+            (Some("150x240".to_owned()), Some(margin))
+        } else if fits_mega_150x360 {
+            let margin = [
+                750 - stats.right,
+                stats.left + 750,
+                1800 - stats.top,
+                stats.bottom + 1800,
+            ]
+            .into_iter()
+            .min()
+            .unwrap_or(0) as f64
+                * 0.1;
+            (Some("150x360".to_owned()), Some(margin))
+        } else {
+            (None, None)
+        };
+
         let mut stop_stitches = vec![0usize; self.threads.len().max(1)];
         let mut thread_idx = 0usize;
         let mut prev: Option<(i32, i32)> = None;
+        let mut just_jumped = false;
         let mut long_stitch_count_7mm = 0usize;
         let mut split_stitch_count_12_7mm = 0usize;
         let mut max_stitch_mm = 0.0_f64;
         let mut max_stitch_at_mm = None;
+        let mut max_stitch_point_idx = None;
         let mut short_stitch_count_0_3mm = 0usize;
         let mut dense_knot_clusters = 0usize;
+        let mut first_knot_at_mm = None;
+        let mut first_knot_point_idx = None;
         let mut short_run = 0usize;
 
-        for point in &self.points {
+        for (pt_idx, point) in self.points.iter().enumerate() {
             match &point.command {
                 StitchCommand::End => break,
                 StitchCommand::Stitch => {
@@ -467,9 +509,12 @@ impl Design {
                         let dx = (point.x - px).abs();
                         let dy = (point.y - py).abs();
                         let len_mm = ((point.x - px) as f64).hypot((point.y - py) as f64) * 0.1;
+                        // Skip the zero-length needle-drop anchor right after a Jump/Trim when tracking short runs.
+                        let is_jump_anchor = just_jumped && len_mm == 0.0;
                         if len_mm > max_stitch_mm {
                             max_stitch_mm = len_mm;
                             max_stitch_at_mm = Some((point.x as f64 * 0.1, point.y as f64 * 0.1));
+                            max_stitch_point_idx = Some(pt_idx);
                         }
                         if len_mm > 7.0 {
                             long_stitch_count_7mm += 1;
@@ -480,28 +525,39 @@ impl Design {
                         if len_mm > 0.0 && len_mm < 0.3 {
                             short_stitch_count_0_3mm += 1;
                         }
-                        if len_mm < 0.35 {
-                            short_run += 1;
-                            if short_run == 4 {
-                                dense_knot_clusters += 1;
+                        if !is_jump_anchor {
+                            if len_mm < 0.35 {
+                                short_run += 1;
+                                if short_run == 4 {
+                                    dense_knot_clusters += 1;
+                                    if first_knot_at_mm.is_none() {
+                                        first_knot_at_mm =
+                                            Some((point.x as f64 * 0.1, point.y as f64 * 0.1));
+                                        first_knot_point_idx = Some(pt_idx);
+                                    }
+                                }
+                            } else {
+                                short_run = 0;
                             }
-                        } else {
-                            short_run = 0;
                         }
                     }
                     prev = Some((point.x, point.y));
+                    just_jumped = false;
                 }
                 StitchCommand::Jump | StitchCommand::Trim => {
                     prev = Some((point.x, point.y));
+                    just_jumped = true;
                     short_run = 0;
                 }
                 StitchCommand::ColorChange | StitchCommand::Stop => {
                     thread_idx = (thread_idx + 1).min(stop_stitches.len().saturating_sub(1));
                     prev = None;
+                    just_jumped = false;
                     short_run = 0;
                 }
                 StitchCommand::Other(_) => {
                     prev = None;
+                    just_jumped = false;
                     short_run = 0;
                 }
             }
@@ -520,29 +576,61 @@ impl Design {
             }
         }
 
+        let density = crate::density::DensityMap::from_design(self);
+        let metrics = self.stitch_metrics();
+
         let mut issues = Vec::new();
         if total_stitches == 0 {
             issues.push(PreflightIssue {
                 severity: PreflightSeverity::Error,
                 code: "no_stitches".to_owned(),
                 message: "Design contains no stitches.".to_owned(),
+                at_mm: None,
+                point_index: None,
             });
         }
         if !fits_mega_150x360 {
+            let hint = fits_rotated_90_hoop
+                .as_deref()
+                .map(|h| format!(" Rotating 90° fits the {h} mm hoop."))
+                .unwrap_or_default();
             issues.push(PreflightIssue {
                 severity: PreflightSeverity::Error,
                 code: "exceeds_mega_hoop".to_owned(),
                 message: format!(
-                    "Design ({:.1} × {:.1} mm) exceeds the 150 × 360 mm Mega Hoop.",
+                    "Design ({:.1} × {:.1} mm) exceeds the 150 × 360 mm Mega Hoop.{hint}",
                     stats.width as f64 * 0.1,
                     stats.height as f64 * 0.1
                 ),
+                at_mm: None,
+                point_index: None,
             });
         } else if !fits_large_150x240 {
+            let hint = fits_rotated_90_hoop
+                .as_deref()
+                .map(|h| format!(" Rotate 90° to fit the standard {h} mm hoop."))
+                .unwrap_or_default();
             issues.push(PreflightIssue {
                 severity: PreflightSeverity::Info,
                 code: "requires_mega_hoop".to_owned(),
-                message: "Requires the multi-position 150 × 360 mm Mega Hoop.".to_owned(),
+                message: format!(
+                    "Requires the multi-position 150 × 360 mm Mega Hoop.{hint}"
+                ),
+                at_mm: None,
+                point_index: None,
+            });
+        } else if let Some(margin) = hoop_margin_mm
+            && margin < 2.5
+            && let Some(hoop) = recommended_hoop.as_deref()
+        {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Info,
+                code: "tight_hoop_margin".to_owned(),
+                message: format!(
+                    "Tight {margin:.1} mm clearance inside {hoop} mm hoop (check presser foot clearance)."
+                ),
+                at_mm: None,
+                point_index: None,
             });
         }
         if split_stitch_count_12_7mm > 0 {
@@ -552,6 +640,8 @@ impl Design {
                 message: format!(
                     "{split_stitch_count_12_7mm} stitch(es) exceed 12.7 mm and will be auto-split in SHV."
                 ),
+                at_mm: max_stitch_at_mm,
+                point_index: max_stitch_point_idx,
             });
         }
         if long_stitch_count_7mm > 0 {
@@ -561,6 +651,8 @@ impl Design {
                 message: format!(
                     "{long_stitch_count_7mm} stitch(es) exceed 7.0 mm (max {max_stitch_mm:.1} mm; snag risk)."
                 ),
+                at_mm: max_stitch_at_mm,
+                point_index: max_stitch_point_idx,
             });
         }
         if dense_knot_clusters > 0 {
@@ -570,6 +662,41 @@ impl Design {
                 message: format!(
                     "{dense_knot_clusters} dense cluster(s) of tiny stitches (< 0.35 mm; thread break / bird-nest risk)."
                 ),
+                at_mm: first_knot_at_mm,
+                point_index: first_knot_point_idx,
+            });
+        }
+        if density.peak_per_mm2 >= crate::density::DENSITY_CRITICAL_PER_MM2 {
+            let loc = density
+                .peak_at_mm
+                .map(|(x, y)| format!(" at ({x:.1}, {y:.1}) mm"))
+                .unwrap_or_default();
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warning,
+                code: "critical_needle_density".to_owned(),
+                message: format!(
+                    "Extreme thread buildup: {} penetrations/mm²{loc} ({} hotspot(s); needle-break risk).",
+                    density.peak_per_mm2,
+                    density.hotspots.len()
+                ),
+                at_mm: density.peak_at_mm,
+                point_index: density.peak_point_index,
+            });
+        } else if density.peak_per_mm2 >= crate::density::DENSITY_WARNING_PER_MM2 {
+            let loc = density
+                .peak_at_mm
+                .map(|(x, y)| format!(" at ({x:.1}, {y:.1}) mm"))
+                .unwrap_or_default();
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warning,
+                code: "high_needle_density".to_owned(),
+                message: format!(
+                    "High stitch density: {} penetrations/mm²{loc} ({} hotspot(s)).",
+                    density.peak_per_mm2,
+                    density.hotspots.len()
+                ),
+                at_mm: density.peak_at_mm,
+                point_index: density.peak_point_index,
             });
         }
         if !duplicate_adjacent_shv_stops.is_empty() {
@@ -584,6 +711,20 @@ impl Design {
                 message: format!(
                     "Adjacent thread stop(s) {stop_list} resolve to the same Designer 1 SHV color."
                 ),
+                at_mm: None,
+                point_index: None,
+            });
+        }
+        if metrics.bobbin_thread_m > 30.0 {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Info,
+                code: "bobbin_capacity".to_owned(),
+                message: format!(
+                    "Estimated bobbin usage ({:.1} m) may exceed one wound Viking bobbin (~30 m); keep a spare ready.",
+                    metrics.bobbin_thread_m
+                ),
+                at_mm: None,
+                point_index: None,
             });
         }
 
@@ -592,12 +733,18 @@ impl Design {
             fits_standard_100,
             fits_large_150x240,
             fits_mega_150x360,
+            fits_rotated_90_hoop,
+            hoop_margin_mm,
             long_stitch_count_7mm,
             split_stitch_count_12_7mm,
             max_stitch_mm,
             max_stitch_at_mm,
             short_stitch_count_0_3mm,
             dense_knot_clusters,
+            peak_density_per_mm2: density.peak_per_mm2,
+            peak_density_at_mm: density.peak_at_mm,
+            density_hotspot_count: density.hotspots.len(),
+            multi_stop_overlap_mm2: density.multi_stop_overlap_mm2,
             duplicate_adjacent_shv_stops,
             issues,
         }
@@ -612,11 +759,15 @@ pub enum PreflightSeverity {
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreflightIssue {
     pub severity: PreflightSeverity,
     pub code: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_mm: Option<(f64, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -625,12 +776,24 @@ pub struct DesignPreflight {
     pub fits_standard_100: bool,
     pub fits_large_150x240: bool,
     pub fits_mega_150x360: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fits_rotated_90_hoop: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hoop_margin_mm: Option<f64>,
     pub long_stitch_count_7mm: usize,
     pub split_stitch_count_12_7mm: usize,
     pub max_stitch_mm: f64,
     pub max_stitch_at_mm: Option<(f64, f64)>,
     pub short_stitch_count_0_3mm: usize,
     pub dense_knot_clusters: usize,
+    #[serde(default)]
+    pub peak_density_per_mm2: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_density_at_mm: Option<(f64, f64)>,
+    #[serde(default)]
+    pub density_hotspot_count: usize,
+    #[serde(default)]
+    pub multi_stop_overlap_mm2: f64,
     pub duplicate_adjacent_shv_stops: Vec<usize>,
     pub issues: Vec<PreflightIssue>,
 }

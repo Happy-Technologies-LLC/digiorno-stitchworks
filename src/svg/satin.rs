@@ -923,6 +923,25 @@ pub(crate) fn auto_route_satin_columns(
 
     let mut work_cols: Vec<PreparedSatin> = columns.to_vec();
 
+    // Precompute AABBs for each satin column so disjoint columns skip O(P^2) rung checks.
+    let col_aabb = |col: &PreparedSatin| -> [f64; 4] {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in &col.pairs {
+            min_x = min_x.min(p.a.x).min(p.b.x);
+            min_y = min_y.min(p.a.y).min(p.b.y);
+            max_x = max_x.max(p.a.x).max(p.b.x);
+            max_y = max_y.max(p.a.y).max(p.b.y);
+        }
+        [min_x, min_y, max_x, max_y]
+    };
+    let aabbs_close = |a: [f64; 4], b: [f64; 4], tol: f64| -> bool {
+        a[0] <= b[2] + tol && b[0] <= a[2] + tol && a[1] <= b[3] + tol && b[1] <= a[3] + tol
+    };
+    let col_boxes: Vec<[f64; 4]> = work_cols.iter().map(col_aabb).collect();
+
     // Rotate closed rings to seam at a touching column or nearest start_hint.
     for c_idx in 0..work_cols.len() {
         let len = work_cols[c_idx].pairs.len();
@@ -942,7 +961,7 @@ pub(crate) fn auto_route_satin_columns(
         }
         let mut best_touch: Option<(f64, usize)> = None;
         for (o_idx, other) in columns.iter().enumerate() {
-            if o_idx == c_idx {
+            if o_idx == c_idx || !aabbs_close(col_boxes[c_idx], col_boxes[o_idx], 0.5) {
                 continue;
             }
             for (i, p) in work_cols[c_idx].pairs.iter().enumerate() {
@@ -995,6 +1014,9 @@ pub(crate) fn auto_route_satin_columns(
     let mut contact: Vec<usize> = (0..work_cols.len()).collect();
     for a in 0..work_cols.len() {
         for b in (a + 1)..work_cols.len() {
+            if !aabbs_close(col_boxes[a], col_boxes[b], CONTACT_MM + 0.05) {
+                continue;
+            }
             if work_cols[a]
                 .pairs
                 .iter()
@@ -1021,7 +1043,10 @@ pub(crate) fn auto_route_satin_columns(
         let mut raw_splits: Vec<usize> = vec![0, p_len - 1];
 
         for (o_idx, other) in work_cols.iter().enumerate() {
-            if o_idx == c_idx || other.pairs.len() < 2 {
+            if o_idx == c_idx
+                || other.pairs.len() < 2
+                || !aabbs_close(col_boxes[c_idx], col_boxes[o_idx], 0.5)
+            {
                 continue;
             }
             // T-junctions: endpoint pairs of `other` touching interior of `col`.

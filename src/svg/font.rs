@@ -222,8 +222,7 @@ pub(crate) fn generate_text_stitches(params: &TextStitchParams<'_>) -> Vec<Emitt
                     },
                     false,
                 );
-                if script
-                    && let Some(prev) = cur_pos
+                if let Some(prev) = cur_pos
                     && let Some(EmittedMove::Stitch(p)) = routed.first().map(|m| m.mv)
                 {
                     let dist = prev.dist(p);
@@ -435,12 +434,22 @@ fn arc_satin(
 }
 
 fn join_satin_paths(parts: Vec<GlyphStroke>) -> GlyphStroke {
-    let mut rail_a = Vec::new();
-    let mut rail_b = Vec::new();
+    let mut rail_a: Vec<Pt> = Vec::new();
+    let mut rail_b: Vec<Pt> = Vec::new();
     for part in parts {
         if let GlyphStroke::Satin(paths) = part {
-            rail_a.extend_from_slice(&paths[0]);
-            rail_b.extend_from_slice(&paths[1]);
+            let (mut pa, mut pb) = (paths[0].clone(), paths[1].clone());
+            if let (Some(&la), Some(&lb), Some(&na), Some(&nb)) =
+                (rail_a.last(), rail_b.last(), pa.first(), pb.first())
+            {
+                let straight = la.dist_sq(na) + lb.dist_sq(nb);
+                let swapped = la.dist_sq(nb) + lb.dist_sq(na);
+                if swapped + 1e-9 < straight {
+                    std::mem::swap(&mut pa, &mut pb);
+                }
+            }
+            rail_a.extend(pa);
+            rail_b.extend(pb);
         }
     }
     GlyphStroke::Satin(vec![rail_a, rail_b])
@@ -1755,5 +1764,39 @@ mod tests {
             );
             assert_eq!(report.design.preflight().dense_knot_clusters, 0, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn satin_glyphs_join_rails_without_bowtie_twist_and_break_continuous_lines() {
+        for ch in ['S', 's', 'U', 'u', 't'] {
+            let def = build_satin_glyph(ch, false);
+            for stroke in def.strokes {
+                if let GlyphStroke::Satin(rails) = stroke {
+                    let a = &rails[0];
+                    let b = &rails[1];
+                    assert_eq!(a.len(), b.len());
+                    // Adjacent rail points should stay on the same side (never cross over a ~1.7u ribbon).
+                    for i in 1..a.len() {
+                        let straight = a[i - 1].dist_sq(a[i]) + b[i - 1].dist_sq(b[i]);
+                        let crossed = a[i - 1].dist_sq(b[i]) + b[i - 1].dist_sq(a[i]);
+                        assert!(
+                            straight <= crossed + 1e-6,
+                            "glyph '{ch}' twisted rails at vertex {i}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Continuous mode on non-script VikingSansSatin must not slash a stitch across lines/words.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">
+            <text id="t" x="50" y="30" font-size="14" text-anchor="middle">HELLO WORLD
+SECOND LINE</text></svg>"#;
+        let mut recipe = SvgStitchRecipe::default();
+        let ov = recipe.elements.entry("t".into()).or_default();
+        ov.font = Some(EmbroideryFontId::VikingSansSatin);
+        ov.letter_trim = Some(LetterTrimMode::Continuous);
+        let report = compile_svg_str(svg, "cont", &LoadOptions::default(), &recipe).unwrap();
+        assert_eq!(report.design.preflight().long_stitch_count_7mm, 0);
     }
 }

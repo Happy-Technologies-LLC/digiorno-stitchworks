@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use designer1_tools::gotek::{
-    GotekOptions, check_gotek_device, create_blank_image, extract_slot_files, init_workspace,
-    inspect_image, inspect_slot, pack_workspace, read_slot, verify_slot, verify_workspace_slots,
-    write_slot, write_workspace_slots,
+    GotekOptions, check_gotek_device, create_blank_image, discover_gotek_devices,
+    extract_slot_files, init_workspace, inspect_image, inspect_slot, pack_workspace, read_slot,
+    verify_slot, verify_workspace_slots, write_slot, write_workspace_slots_with_options,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -39,6 +39,10 @@ fn main() -> Result<()> {
             let report = inspect_image(&args.image)?;
             print_report(cli.json, &report)
         }
+        Command::ListDevices => {
+            let (devices, warning) = discover_gotek_devices()?;
+            print_report(cli.json, &DeviceListReport { devices, warning })
+        }
         Command::CheckDevice(args) => {
             let report = check_gotek_device(&args.device)?;
             print_report(cli.json, &report)
@@ -71,12 +75,13 @@ fn main() -> Result<()> {
         }
         Command::Write(args) => {
             args.require_write_confirmation()?;
-            let report = write_workspace_slots(
+            let report = write_workspace_slots_with_options(
                 &args.device,
                 &GotekOptions {
                     root: args.common.root,
                 },
                 &args.slots,
+                args.force,
             )?;
             print_report(cli.json, &report)
         }
@@ -101,7 +106,8 @@ fn main() -> Result<()> {
                 root: args.common.root.clone(),
             };
             let pack = pack_workspace(&options)?;
-            let write = write_workspace_slots(&args.device, &options, &args.slots)?;
+            let write =
+                write_workspace_slots_with_options(&args.device, &options, &args.slots, args.force)?;
             print_report(cli.json, &SyncReport { pack, write })
         }
     }
@@ -126,6 +132,8 @@ enum Command {
     Pack(RootArgs),
     /// Inspect a 1.44MB FAT12 floppy image.
     InspectImage(InspectImageArgs),
+    /// Discover candidate removable Gotek USB devices on this system.
+    ListDevices,
     /// Check whether a raw device or bank file looks like initialized Gotek media.
     CheckDevice(DeviceArgs),
     /// Inspect the FAT12 directory and Designer 1 menus inside one Gotek slot.
@@ -219,6 +227,8 @@ struct WorkspaceDeviceArgs {
     device: PathBuf,
     #[arg(help = "Optional slot numbers such as 1 2 003")]
     slots: Vec<u16>,
+    #[arg(long, help = "Write slots even when their .floppy.written.hash matches")]
+    force: bool,
     #[arg(long, help = "Required for raw writes")]
     confirm_device: bool,
 }
@@ -245,6 +255,8 @@ struct SyncArgs {
     device: PathBuf,
     #[arg(help = "Optional slot numbers such as 1 2 003")]
     slots: Vec<u16>,
+    #[arg(long, help = "Write slots even when their .floppy.written.hash matches")]
+    force: bool,
     #[arg(long, help = "Required for raw writes")]
     confirm_device: bool,
 }
@@ -274,6 +286,12 @@ impl SimpleStatus {
 struct SyncReport<T, U> {
     pack: T,
     write: U,
+}
+
+#[derive(Debug, Serialize)]
+struct DeviceListReport<T> {
+    devices: Vec<T>,
+    warning: Option<String>,
 }
 
 fn require_write_confirmation(confirm: bool, device: &PathBuf) -> Result<()> {

@@ -249,6 +249,12 @@ fn build_segments(design: &Design) -> Result<(Vec<Segment>, Vec<(i32, i32)>)> {
         }
     }
 
+    // Drop trailing empty segments (e.g., if input ended with ColorChange then End)
+    // before appending the return-to-origin jump so we never emit a phantom color stop.
+    while segments.len() > 1 && segments.last().is_some_and(|s| s.record_count() == 0) {
+        segments.pop();
+    }
+
     // Observed SHV samples return to origin with needle lifted.
     if x_raw != 0 || y_raw != 0 {
         add_trim_jump16(&mut segments.last_mut().unwrap().records, -x_raw, -y_raw)?;
@@ -327,7 +333,7 @@ fn add_stitch_pair(records: &mut Vec<u8>, dx_raw: i32, dy_raw: i32) -> Result<()
 }
 
 fn split_stitch_delta(dx: i32, dy: i32) -> Vec<(i32, i32)> {
-    let max_abs = dx.abs().max(dy.abs());
+    let max_abs = (dx as i64).abs().max((dy as i64).abs());
     let mut n = ((max_abs as f64) / 127.0).ceil().max(1.0) as i32;
     loop {
         let mut pieces = Vec::new();
@@ -683,6 +689,7 @@ pub fn stitch_points_from_shv(blob: &[u8]) -> Result<Vec<(i32, i32, bool)>> {
     let mut i = 0usize;
     let mut x_raw = 0i32;
     let mut y_raw = 0i32;
+    let mut needle_up = false;
     while i < records.len() {
         let a = records[i][0];
         let b = records[i][1];
@@ -692,13 +699,20 @@ pub fn stitch_points_from_shv(blob: &[u8]) -> Result<Vec<(i32, i32, bool)>> {
                 let dy = i16::from_be_bytes([records[i + 2][0], records[i + 2][1]]) as i32;
                 x_raw += dx;
                 y_raw += dy;
-                out.push((x_raw, -y_raw, false));
+                // Bare `80 01 ... 80 02` (without preceding `80 03`) is a long satin stitch in official SHVs.
+                let is_stitch = !needle_up;
+                needle_up = false;
+                out.push((x_raw, -y_raw, is_stitch));
                 i += 4;
                 continue;
+            }
+            if b == 0x03 {
+                needle_up = true;
             }
             out.push((x_raw, -y_raw, false));
             i += 1;
         } else {
+            needle_up = false;
             x_raw += a as i8 as i32;
             y_raw += b as i8 as i32;
             out.push((x_raw, -y_raw, true));
@@ -808,6 +822,7 @@ pub(crate) fn decode_stitch_path(
     let mut i = 0usize;
     let mut x_raw = 0i32;
     let mut y_raw = 0i32;
+    let mut needle_up = false;
     let mut seg_idx = 0usize;
     let mut seg_records_remaining = report
         .color_rows
@@ -818,6 +833,7 @@ pub(crate) fn decode_stitch_path(
     while i < records.len() {
         while seg_records_remaining == 0 && seg_idx + 1 < report.color_rows.len() {
             seg_idx += 1;
+            needle_up = false;
             points.push(StitchPoint {
                 x: x_raw,
                 y: -y_raw,
@@ -834,13 +850,21 @@ pub(crate) fn decode_stitch_path(
                 let dy = i16::from_be_bytes([records[i + 2][0], records[i + 2][1]]) as i32;
                 x_raw += dx;
                 y_raw += dy;
+                // Official Husqvarna factory SHV files use bare `80 01 ... 80 02` (no `80 03`) for long satin stitches.
+                let (cmd, step_kind) = if needle_up {
+                    (StitchCommand::Jump, ShvStepKind::Jump)
+                } else {
+                    (StitchCommand::Stitch, ShvStepKind::Stitch)
+                };
+                needle_up = false;
                 points.push(StitchPoint {
                     x: x_raw,
                     y: -y_raw,
-                    command: StitchCommand::Jump,
+                    command: cmd,
                 });
-                (4, ShvStepKind::Jump)
+                (4, step_kind)
             } else if b == 0x03 {
+                needle_up = true;
                 points.push(StitchPoint {
                     x: x_raw,
                     y: -y_raw,
@@ -856,6 +880,7 @@ pub(crate) fn decode_stitch_path(
                 (1, ShvStepKind::Jump)
             }
         } else {
+            needle_up = false;
             x_raw += a as i8 as i32;
             y_raw += b as i8 as i32;
             points.push(StitchPoint {
@@ -1324,5 +1349,84 @@ mod tests {
         assert_eq!(boundaries[1].stop_index, 1);
         assert_eq!(boundaries[1].start_step, boundaries[0].end_step + 1);
         assert_eq!(boundaries[1].end_step, steps.len());
+    }
+
+    #[test]
+    fn decodes_bare_factory_long_satin_as_stitch_and_drops_trailing_empty_color() {
+        // Verify trailing ColorChange does not create a phantom return-to-origin stop.
+        let design = Design {
+            name: "TrailCC".to_owned(),
+            threads: vec![
+                Thread::from_parts(Some("#ff0000".to_owned()), None, None, None),
+                Thread::from_parts(Some("#0000ff".to_owned()), None, None, None),
+            ],
+            points: vec![
+                StitchPoint {
+                    x: 10,
+                    y: 10,
+                    command: StitchCommand::Jump,
+                },
+                StitchPoint {
+                    x: 10,
+                    y: 10,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 40,
+                    y: 10,
+                    command: StitchCommand::Stitch,
+                },
+                StitchPoint {
+                    x: 40,
+                    y: 10,
+                    command: StitchCommand::ColorChange,
+                },
+                StitchPoint {
+                    x: 40,
+                    y: 10,
+                    command: StitchCommand::End,
+                },
+            ],
+        };
+        let blob = build_shv(&design, &ShvOptions::default()).unwrap();
+        let report = validate_generated_shv(&blob).unwrap();
+        assert_eq!(report.color_count, 1);
+
+        // Craft a minimal valid SHV containing a bare `80 01 dx dy 80 02` (no `80 03` prefix)
+        // followed by a trimmed jump back to origin, matching official factory SHVs.
+        let mut bare_blob = Vec::new();
+        bare_blob.extend_from_slice(OFFICIAL_NOTICE);
+        bare_blob.push(4);
+        bare_blob.extend_from_slice(b"BARE");
+        bare_blob.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0x10]); // 1x1 preview
+        bare_blob.push(1); // 1 color
+        bare_blob.extend_from_slice(&SUMMARY_CONSTANTS);
+        bare_blob.extend_from_slice(&150i16.to_be_bytes()); // right
+        bare_blob.extend_from_slice(&0i16.to_be_bytes()); // top
+        bare_blob.extend_from_slice(&0i16.to_be_bytes()); // left
+        bare_blob.extend_from_slice(&0i16.to_be_bytes()); // bottom
+        bare_blob.extend_from_slice(&9u32.to_be_bytes()); // 4 bare + 1 trim + 4 jump
+        // color row
+        bare_blob.extend_from_slice(&9u32.to_be_bytes());
+        bare_blob.push(3); // Red
+        bare_blob.extend_from_slice(&[0; 9]);
+        // bare 80 01 +150, 0 80 02 (long satin stitch)
+        bare_blob.extend_from_slice(&[0x80, 0x01]);
+        bare_blob.extend_from_slice(&150i16.to_be_bytes());
+        bare_blob.extend_from_slice(&0i16.to_be_bytes());
+        bare_blob.extend_from_slice(&[0x80, 0x02]);
+        // trimmed jump back to origin
+        bare_blob.extend_from_slice(&[0x80, 0x03, 0x80, 0x01]);
+        bare_blob.extend_from_slice(&(-150i16).to_be_bytes());
+        bare_blob.extend_from_slice(&0i16.to_be_bytes());
+        bare_blob.extend_from_slice(&[0x80, 0x02]);
+
+        let parsed = validate_generated_shv(&bare_blob).unwrap();
+        let (decoded, steps) = decode_stitch_path(&bare_blob, &parsed);
+        assert_eq!(steps[0].kind, ShvStepKind::Stitch);
+        assert_eq!(steps[1].kind, ShvStepKind::Trim);
+        assert_eq!(steps[2].kind, ShvStepKind::Jump);
+        assert_eq!(decoded.points[0].command, StitchCommand::Stitch);
+        assert_eq!(decoded.points[0].x, 150);
     }
 }

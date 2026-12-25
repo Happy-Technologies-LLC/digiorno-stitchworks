@@ -17,13 +17,18 @@
 
 pub mod cli;
 pub mod color;
+pub mod density;
 pub mod disk;
+pub mod formats;
 pub mod gotek;
 pub mod gui;
 pub(crate) mod gui_theme;
 pub mod inkstitch;
 pub mod model;
+pub mod png;
 pub mod preview;
 pub mod shv;
 pub mod svg;
+pub mod threads;
+pub mod transform;
 pub mod updater;
