@@ -2488,63 +2488,66 @@ impl Designer1App {
                 };
 
                 row_frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let spool_match = match_thread(rgb, self.thread_brand);
-                        let solo_resp = ui
-                            .horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                paint_color_dot(ui, source_color, swatch_stroke);
-                                let display_title = if let Some(m) = spool_match {
-                                    format!("{} · #{}", thread.display_name(), m.catalog_number)
-                                } else {
-                                    thread.display_name().to_owned()
-                                };
-                                let mut name_text = egui::RichText::new(display_title);
-                                if is_solo {
-                                    name_text = name_text.strong();
-                                }
-                                ui.add(egui::Label::new(name_text).truncate());
-                            })
-                            .response
-                            .interact(Sense::click())
-                            .on_hover_cursor(CursorIcon::PointingHand);
+                    let spool_match = match_thread(rgb, self.thread_brand);
+                    let source_hex = thread
+                        .resolved_rgb()
+                        .map(|c| c.to_hex())
+                        .or_else(|| thread.color.clone())
+                        .unwrap_or_else(|| shv_color.rgb.to_hex());
+                    let stop_sew = stop.map_or(0.0, |s| s.sew_seconds);
+                    let stop_top_m = stop.map_or(0.0, |s| s.top_thread_m);
+                    let spool_line = if let Some(m) = spool_match {
+                        format!(
+                            "\nSpool match: {} ({}) · ΔE {:.1} ({})",
+                            m.short_code(),
+                            m.name,
+                            m.delta_e,
+                            m.quality_label()
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let tooltip = format!(
+                        "Stop #{}: {} · Source {} · SHV #{} ({}){spool_line}\n\
+                         {} stitches · ~{} sew · {:.2} m ({:.1} yd) top thread\nClick to solo/unsolo",
+                        idx + 1,
+                        thread.display_name(),
+                        source_hex,
+                        shv_color.index,
+                        shv_color.name,
+                        count,
+                        format_duration(stop_sew),
+                        stop_top_m,
+                        meters_to_yards(stop_top_m),
+                    );
 
-                        let source_hex = thread
-                            .resolved_rgb()
-                            .map(|c| c.to_hex())
-                            .or_else(|| thread.color.clone())
-                            .unwrap_or_else(|| shv_color.rgb.to_hex());
-                        let stop_sew = stop.map_or(0.0, |s| s.sew_seconds);
-                        let stop_top_m = stop.map_or(0.0, |s| s.top_thread_m);
-                        let spool_line = if let Some(m) = spool_match {
-                            format!(
-                                "\nSpool match: {} ({}) · ΔE {:.1} ({})",
-                                m.short_code(),
-                                m.name,
-                                m.delta_e,
-                                m.quality_label()
-                            )
-                        } else {
-                            String::new()
-                        };
-                        let solo_resp = solo_resp.on_hover_text(format!(
-                            "Stop #{}: {} · Source {} · SHV #{} ({}){spool_line}\n\
-                             {} stitches · ~{} sew · {:.2} m ({:.1} yd) top thread\nClick to solo/unsolo",
-                            idx + 1,
-                            thread.display_name(),
-                            source_hex,
-                            shv_color.index,
-                            shv_color.name,
-                            count,
-                            format_duration(stop_sew),
-                            stop_top_m,
-                            meters_to_yards(stop_top_m),
-                        ));
-                        if solo_resp.clicked() {
-                            self.solo_thread = if is_solo { None } else { Some(idx) };
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            paint_color_dot(ui, source_color, swatch_stroke);
+                            let display_title = if let Some(m) = spool_match {
+                                format!("{} · #{}", thread.display_name(), m.catalog_number)
+                            } else {
+                                thread.display_name().to_owned()
+                            };
+                            let mut name_text = egui::RichText::new(display_title);
+                            if is_solo {
+                                name_text = name_text.strong();
+                            }
+                            let solo_resp = ui
+                                .add(
+                                    egui::Label::new(name_text)
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(tooltip);
+                            if solo_resp.clicked() {
+                                self.solo_thread = if is_solo { None } else { Some(idx) };
+                            }
+                        },
+                        |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let shv_btn_label = if is_overridden {
                                 format!("{} #{}*", shv_color.name, shv_color.index)
@@ -2645,8 +2648,8 @@ impl Designer1App {
                             }
 
                             ui.monospace(count.to_string());
-                        });
-                    });
+                        },
+                    );
                 });
                 ui.add_space(3.0);
             }

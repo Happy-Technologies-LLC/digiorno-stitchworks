@@ -69,8 +69,8 @@ struct CommonInputArgs {
     #[arg(long, value_enum, default_value_t = YAxisArg::Down)]
     input_y_axis: YAxisArg,
 
-    /// Rotate the loaded design clockwise by the given degrees (e.g. 90 to fit the 150x240 hoop).
-    #[arg(long, default_value_t = 0.0)]
+    /// Rotate the loaded design clockwise by the given degrees (e.g. 90 or -90 to fit the 150x240 hoop).
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     rotate: f64,
 
     /// Mirror horizontally (flip left-to-right).
@@ -246,15 +246,15 @@ struct Render3dArgs {
     finish: ThreadFinish,
 
     /// Camera tilt angle from overhead in degrees (0..72).
-    #[arg(long, default_value_t = 25.0)]
+    #[arg(long, default_value_t = 25.0, allow_hyphen_values = true)]
     tilt: f32,
 
     /// Camera rotation angle in degrees (-180..180).
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     turn: f32,
 
     /// Key light azimuth angle in degrees (0..360).
-    #[arg(long, default_value_t = 130.0)]
+    #[arg(long, default_value_t = 130.0, allow_hyphen_values = true)]
     light: f32,
 
     /// Simulated thread width in mm (0.20..0.55).
@@ -846,5 +846,31 @@ mod tests {
             std::fs::metadata(&img_path).unwrap().len(),
             crate::gotek::FLOPPY_SIZE as u64
         );
+    }
+
+    #[test]
+    fn cli_accepts_negative_rotate_and_turn_angles() {
+        let cli = Cli::try_parse_from([
+            "designer1",
+            "render-3d",
+            "design.svg",
+            "-o",
+            "out.png",
+            "--rotate",
+            "-90",
+            "--turn",
+            "-14",
+            "--light",
+            "-30",
+        ])
+        .expect("negative numeric angles should parse cleanly");
+        match cli.command {
+            Command::Render3d(args) => {
+                assert!((args.common.rotate + 90.0).abs() < 1e-9);
+                assert!((args.turn + 14.0).abs() < 1e-6);
+                assert!((args.light + 30.0).abs() < 1e-6);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

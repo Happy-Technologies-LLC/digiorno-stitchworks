@@ -18,11 +18,24 @@ pub fn density_heat_color(stitches_per_mm2: u32, dark_backdrop: bool) -> Color32
         ]
     };
     let v = stitches_per_mm2 as f32;
-    let blue = [59, 130, 246];
-    let emerald = [16, 185, 129];
-    let gold = [245, 158, 11];
-    let orange = [249, 115, 22];
-    let crimson = [220, 38, 38];
+    let (blue, emerald, gold, orange, crimson) = if dark_backdrop {
+        (
+            [59, 130, 246],
+            [16, 185, 129],
+            [245, 158, 11],
+            [249, 115, 22],
+            [220, 38, 38],
+        )
+    } else {
+        // Deeper, higher-contrast ramp so low-to-mid density reads crisply on Linen Light and Amber LCD.
+        (
+            [29, 78, 216],
+            [4, 120, 87],
+            [217, 119, 6],
+            [234, 88, 12],
+            [185, 28, 28],
+        )
+    };
 
     let [r, g, b] = if v <= 6.0 {
         lerp(blue, emerald, (v - 1.0) / 5.0)
@@ -41,9 +54,12 @@ pub fn density_heat_color(stitches_per_mm2: u32, dark_backdrop: bool) -> Color32
         crimson
     };
 
-    let base_alpha = if dark_backdrop { 205.0 } else { 185.0 };
-    let alpha = ((0.28 + 0.72 * (v / DENSITY_CRITICAL_PER_MM2 as f32).clamp(0.0, 1.0)) * base_alpha)
-        .round() as u8;
+    let t = (v / DENSITY_CRITICAL_PER_MM2 as f32).clamp(0.0, 1.0);
+    let alpha = if dark_backdrop {
+        ((0.30 + 0.70 * t) * 208.0).round() as u8
+    } else {
+        ((0.48 + 0.52 * t) * 224.0).round() as u8
+    };
     Color32::from_rgba_unmultiplied(r, g, b, alpha)
 }
 
