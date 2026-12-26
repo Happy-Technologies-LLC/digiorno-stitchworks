@@ -3,7 +3,8 @@
 //! Maps arbitrary sRGB thread colors to the nearest physical spool numbers in popular
 //! 40wt embroidery thread lines (Madeira Rayon, Isacord Polyester, Brother Embroidery,
 //! Sulky Rayon, and Robison-Anton) for display in Designer 1 Studio and printable
-//! operator sew-out sheets.
+//! operator sew-out sheets. `MyThreads` is the owner's own spool inventory, so matches
+//! against it only ever suggest thread that is actually on the shelf.
 
 use crate::color::{Rgb, rgb_to_oklab};
 use crate::formats::pes::BROTHER_PEC_PALETTE;
@@ -16,6 +17,7 @@ use std::str::FromStr;
 pub enum ThreadBrand {
     #[default]
     None,
+    MyThreads,
     MadeiraRayon,
     Isacord,
     Brother,
@@ -24,8 +26,9 @@ pub enum ThreadBrand {
 }
 
 impl ThreadBrand {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::None,
+        Self::MyThreads,
         Self::MadeiraRayon,
         Self::Isacord,
         Self::Brother,
@@ -36,6 +39,7 @@ impl ThreadBrand {
     pub const fn label(self) -> &'static str {
         match self {
             Self::None => "None (Source only)",
+            Self::MyThreads => "My Threads (owned)",
             Self::MadeiraRayon => "Madeira Rayon",
             Self::Isacord => "Isacord Poly",
             Self::Brother => "Brother Embroidery",
@@ -47,6 +51,7 @@ impl ThreadBrand {
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::None => "Off",
+            Self::MyThreads => "Mine",
             Self::MadeiraRayon => "Madeira",
             Self::Isacord => "Isacord",
             Self::Brother => "Brother",
@@ -58,6 +63,7 @@ impl ThreadBrand {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::MyThreads => "mine",
             Self::MadeiraRayon => "madeira",
             Self::Isacord => "isacord",
             Self::Brother => "brother",
@@ -79,13 +85,14 @@ impl FromStr for ThreadBrand {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "none" | "off" | "" => Ok(Self::None),
+            "mine" | "my-threads" | "my_threads" | "inventory" => Ok(Self::MyThreads),
             "madeira" | "madeira_rayon" | "madeira-rayon" => Ok(Self::MadeiraRayon),
             "isacord" | "isacord_poly" | "isacord-poly" => Ok(Self::Isacord),
             "brother" | "brother_embroidery" => Ok(Self::Brother),
             "sulky" | "sulky_rayon" | "sulky-rayon" => Ok(Self::SulkyRayon),
             "robison-anton" | "robison_anton" | "ra" | "r-a" => Ok(Self::RobisonAnton),
             other => Err(format!(
-                "unknown thread brand {other:?}; use none, madeira, isacord, brother, sulky, or robison-anton"
+                "unknown thread brand {other:?}; use none, mine, madeira, isacord, brother, sulky, or robison-anton"
             )),
         }
     }
@@ -122,6 +129,7 @@ impl ThreadMatch {
 pub fn match_thread(rgb: Rgb, brand: ThreadBrand) -> Option<ThreadMatch> {
     let entries: &[(&str, &str, Rgb)] = match brand {
         ThreadBrand::None => return None,
+        ThreadBrand::MyThreads => &MY_THREADS,
         ThreadBrand::MadeiraRayon => &MADEIRA_RAYON,
         ThreadBrand::Isacord => &ISACORD,
         ThreadBrand::Brother => &BROTHER_PEC_PALETTE[1..],
@@ -147,6 +155,52 @@ pub fn match_thread(rgb: Rgb, brand: ThreadBrand) -> Option<ThreadMatch> {
         delta_e: best_dist,
     })
 }
+
+/// Spools the owner has: a 40-color polyester embroidery set. Numbers and names are as
+/// printed on the set's color card; RGBs are median samples of the card's swatch photos,
+/// so they are approximate. Add a row here when a new spool is bought.
+const MY_THREADS: [(&str, &str, Rgb); 40] = [
+    ("001", "White", Rgb::new(231, 230, 235)),
+    ("005", "Silver", Rgb::new(170, 169, 172)),
+    ("007", "Prussian Blue", Rgb::new(38, 43, 113)),
+    ("010", "Cream Brown", Rgb::new(217, 208, 165)),
+    ("017", "Light Blue", Rgb::new(142, 207, 220)),
+    ("019", "Sky Blue", Rgb::new(74, 146, 191)),
+    ("027", "Fresh Green", Rgb::new(198, 216, 146)),
+    ("030", "Vermilion", Rgb::new(253, 92, 105)),
+    ("058", "Dark Brown", Rgb::new(73, 59, 60)),
+    ("070", "Cornflower Blue", Rgb::new(139, 148, 206)),
+    ("079", "Salmon Pink", Rgb::new(211, 138, 143)),
+    ("085", "Pink", Rgb::new(243, 168, 195)),
+    ("086", "Deep Rose", Rgb::new(220, 105, 117)),
+    ("107", "Dark Fuchsia", Rgb::new(142, 28, 94)),
+    ("124", "Flesh Pink", Rgb::new(212, 170, 172)),
+    ("205", "Yellow", Rgb::new(239, 198, 71)),
+    ("208", "Orange", Rgb::new(240, 145, 7)),
+    ("209", "Tangerine", Rgb::new(236, 82, 23)),
+    ("214", "Deep Gold", Rgb::new(218, 146, 52)),
+    ("307", "Linen", Rgb::new(217, 191, 158)),
+    ("323", "Light Brown", Rgb::new(134, 103, 94)),
+    ("328", "Brass", Rgb::new(177, 145, 81)),
+    ("339", "Clay Brown", Rgb::new(146, 52, 35)),
+    ("405", "Blue", Rgb::new(43, 75, 139)),
+    ("420", "Electric Blue", Rgb::new(44, 112, 177)),
+    ("502", "Mint Green", Rgb::new(139, 194, 129)),
+    ("507", "Emerald Green", Rgb::new(36, 114, 68)),
+    ("513", "Lime Green", Rgb::new(110, 202, 109)),
+    ("515", "Moss Green", Rgb::new(79, 119, 4)),
+    ("534", "Teal Green", Rgb::new(38, 88, 82)),
+    ("612", "Lilac", Rgb::new(115, 77, 151)),
+    ("614", "Purple", Rgb::new(89, 58, 132)),
+    ("620", "Magenta", Rgb::new(109, 60, 131)),
+    ("704", "Pewter", Rgb::new(115, 107, 146)),
+    ("707", "Dark Gray", Rgb::new(49, 48, 53)),
+    ("800", "Red", Rgb::new(216, 31, 40)),
+    ("810", "Light Lilac", Rgb::new(204, 147, 188)),
+    ("843", "Beige", Rgb::new(212, 190, 170)),
+    ("900", "Black", Rgb::new(47, 47, 49)),
+    ("1618", "Snow White", Rgb::new(218, 218, 232)),
+];
 
 // Curated 40wt commercial embroidery thread charts (real spool numbers, names, and RGBs).
 
@@ -379,5 +433,33 @@ mod tests {
         let m_brown = match_thread(Rgb::new(144, 79, 29), ThreadBrand::SulkyRayon).unwrap();
         assert_eq!(m_brown.catalog_number, "1129");
         assert!(match_thread(Rgb::new(0, 0, 0), ThreadBrand::None).is_none());
+    }
+
+    #[test]
+    fn owned_spools_have_unique_numbers_and_match_themselves() {
+        let mut numbers: Vec<_> = MY_THREADS.iter().map(|entry| entry.0).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        assert_eq!(numbers.len(), MY_THREADS.len());
+
+        for (number, name, rgb) in MY_THREADS {
+            let m = match_thread(rgb, ThreadBrand::MyThreads).unwrap();
+            assert_eq!((m.catalog_number, m.name), (number, name));
+        }
+    }
+
+    #[test]
+    fn primary_colors_match_the_expected_owned_spool() {
+        for (rgb, number) in [(Rgb::new(0, 0, 0), "900"), (Rgb::new(255, 0, 0), "800")] {
+            let m = match_thread(rgb, ThreadBrand::MyThreads).unwrap();
+            assert_eq!(m.catalog_number, number, "for {}", rgb.to_hex());
+        }
+    }
+
+    #[test]
+    fn every_brand_slug_parses_back_to_itself() {
+        for brand in ThreadBrand::ALL {
+            assert_eq!(brand.slug().parse::<ThreadBrand>(), Ok(brand));
+        }
     }
 }

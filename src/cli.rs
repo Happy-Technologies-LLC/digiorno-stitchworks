@@ -171,7 +171,7 @@ struct InspectArgs {
     #[command(flatten)]
     common: CommonInputArgs,
 
-    /// Match thread stops to a physical embroidery thread catalog (madeira, isacord, brother, sulky, robison-anton).
+    /// Match thread stops to a physical embroidery thread catalog (mine = owned spools, madeira, isacord, brother, sulky, robison-anton).
     #[arg(long, default_value = "none")]
     thread_brand: ThreadBrand,
 
