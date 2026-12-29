@@ -122,7 +122,20 @@ pub fn load_external_stitch_file(path: &Path, options: &LoadOptions) -> Result<D
         }
     }
 
+    ensure_leading_jump(&mut design.points);
     apply_load_options(design, options)
+}
+
+/// Travel to the first needle position with a jump. Without this, a file whose first record is a
+/// stitch sews a stray line from the hoop center once the design is centered.
+fn ensure_leading_jump(points: &mut Vec<StitchPoint>) {
+    let first = points.iter().find(|p| p.command.is_positioning_move());
+    if let Some(p) = first
+        && p.command.is_drawn_stitch()
+    {
+        let (x, y) = (p.x, p.y);
+        points.insert(0, StitchPoint { x, y, command: StitchCommand::Jump });
+    }
 }
 
 /// Apply uniform scaling and optional centering to a stitch [`Design`].
