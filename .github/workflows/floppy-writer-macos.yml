@@ -1,0 +1,36 @@
+name: Floppy Writer macOS
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-portable:
+    # Apple Silicon. macos-15 is a supported arm64 runner; macos-latest is currently macOS 26.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test
+        run: cargo test --locked --lib
+      - name: Build floppy-writer
+        run: cargo build --locked --release --bin floppy-writer
+      - name: Package macOS build
+        run: |
+          mkdir -p dist/samples dist/pretend-floppy
+          cp target/release/floppy-writer dist/floppy-writer
+          chmod +x dist/floppy-writer
+          cp -R assets/floppy-writer-samples/. dist/samples/
+          cp README.md dist/README.md
+          printf '%s\n' '#!/bin/bash' 'cd "$(dirname "$0")"' 'chmod +x ./floppy-writer' 'xattr -d com.apple.quarantine ./floppy-writer 2>/dev/null || true' './floppy-writer --test-floppy ./pretend-floppy ./samples/*' > dist/Start-Test-Mode.command
+          chmod +x dist/Start-Test-Mode.command
+          cd dist
+          zip -r ../floppy-writer-macos.zip floppy-writer Start-Test-Mode.command samples pretend-floppy README.md
+      - name: Upload floppy-writer macOS build
+        uses: actions/upload-artifact@v4
+        with:
+          name: floppy-writer-macos
+          path: floppy-writer-macos.zip
+          if-no-files-found: error

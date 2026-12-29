@@ -25,7 +25,6 @@ const TEST_TITLE: &str = "Designer 1 Floppy Writer — TEST MODE";
 const DRIVE_POLL: Duration = Duration::from_millis(1500);
 const THUMB: usize = 112;
 const WARN: Color32 = Color32::from_rgb(120, 40, 0);
-const OK_GREEN: Color32 = Color32::from_rgb(16, 90, 40);
 
 pub fn run() -> eframe::Result {
     run_with_paths(Vec::new())
@@ -48,6 +47,7 @@ pub fn run_with_paths(initial_paths: Vec<PathBuf>) -> eframe::Result {
                 test_disk: crate::floppy::TestDiskState::Ready,
                 paths: Vec::new(),
                 help: false,
+                zoom: None,
             }
         }
     };
@@ -67,8 +67,8 @@ pub fn run_with_options(options: LaunchOptions) -> eframe::Result {
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("designer1-floppy-writer")
-            .with_inner_size([1040.0, 800.0])
-            .with_min_inner_size([820.0, 640.0])
+            .with_inner_size([1024.0, 720.0])
+            .with_min_inner_size([900.0, 640.0])
             .with_title(title),
         ..Default::default()
     };
@@ -76,7 +76,10 @@ pub fn run_with_options(options: LaunchOptions) -> eframe::Result {
         title,
         native,
         Box::new(move |cc| {
-            apply_large_text(&cc.egui_ctx);
+            apply_app_style(&cc.egui_ctx);
+            if let Some(zoom) = options.zoom {
+                cc.egui_ctx.set_zoom_factor(zoom);
+            }
             let mut app = FloppyWriterApp::new(options.clone());
             app.add_paths(&cc.egui_ctx, options.paths.clone());
             Ok(Box::new(app))
@@ -84,15 +87,26 @@ pub fn run_with_options(options: LaunchOptions) -> eframe::Result {
     )
 }
 
-fn apply_large_text(ctx: &egui::Context) {
-    let mut style = (*ctx.global_style()).clone();
-    style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(20.0));
-    style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(22.0));
-    style.text_styles.insert(egui::TextStyle::Heading, FontId::proportional(30.0));
-    style.spacing.button_padding = Vec2::new(16.0, 10.0);
-    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-    style.visuals.override_text_color = Some(Color32::from_rgb(20, 20, 20));
-    ctx.set_global_style(style);
+fn apply_app_style(ctx: &egui::Context) {
+    // A sewing-room PC is easier to read in a light theme with large type.
+    // set_global_style only changes the active theme, so both themes get the same sizes.
+    ctx.set_theme(egui::ThemePreference::Light);
+    ctx.all_styles_mut(|style| {
+        style.text_styles.insert(egui::TextStyle::Small, FontId::proportional(17.0));
+        style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(20.0));
+        style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(20.0));
+        style.text_styles.insert(egui::TextStyle::Heading, FontId::proportional(28.0));
+        style.spacing.button_padding = Vec2::new(16.0, 10.0);
+        style.spacing.item_spacing = Vec2::new(12.0, 10.0);
+        style.spacing.window_margin = egui::Margin::same(16);
+        style.visuals = egui::Visuals::light();
+        style.visuals.override_text_color = Some(Color32::from_rgb(28, 28, 28));
+        style.visuals.panel_fill = Color32::from_rgb(247, 244, 238);
+        style.visuals.window_fill = Color32::from_rgb(255, 252, 247);
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(236, 232, 224);
+        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(226, 220, 210);
+        style.visuals.selection.bg_fill = Color32::from_rgb(11, 92, 171);
+    });
 }
 
 struct LoadedItem {
@@ -112,6 +126,7 @@ enum Dialog {
     Format { letter: char },
     ConfirmOpen,
     Message { title: String, body: String },
+    Done,
 }
 
 enum WorkerMsg {
@@ -137,6 +152,10 @@ struct FloppyWriterApp {
     progress: String,
     worker: Option<Receiver<WorkerMsg>>,
     last_drive_poll: Instant,
+    undo_remove: Option<(usize, LoadedItem)>,
+    style_ready: bool,
+    busy_started: Option<Instant>,
+    hold_done_until: Option<Instant>,
 }
 
 impl FloppyWriterApp {
@@ -193,6 +212,10 @@ impl FloppyWriterApp {
             progress: String::new(),
             worker: None,
             last_drive_poll: Instant::now(),
+            undo_remove: None,
+            style_ready: false,
+            busy_started: None,
+            hold_done_until: None,
         };
         app.refresh_drives();
         app
@@ -228,13 +251,13 @@ impl FloppyWriterApp {
         if self.test_mode {
             return match self.drives.first() {
                 Some(drive) if drive.media_absent => {
-                    "TEST MODE: the pretend drive is empty. Put a disk in, or restart with --test-disk ready.".to_owned()
+                    "The pretend drive is empty. Put a disk in.".to_owned()
                 }
                 Some(drive) if !drive.ready => {
-                    "TEST MODE: the pretend disk needs to be formatted before writing.".to_owned()
+                    "The pretend disk needs to be formatted before writing.".to_owned()
                 }
-                Some(_) => "TEST MODE: pretend floppy is ready.".to_owned(),
-                None => "TEST MODE: no pretend floppy is available.".to_owned(),
+                Some(_) => "The pretend floppy is ready.".to_owned(),
+                None => "No pretend floppy is available.".to_owned(),
             };
         }
         match self.selected_volume_cached() {
@@ -242,9 +265,9 @@ impl FloppyWriterApp {
                 "Put a floppy disk in the drive.".to_owned()
             }
             Some(drive) if floppy_write_eligibility(drive).is_ok() => {
-                "Floppy disk found. You can open it or write to it.".to_owned()
+                "Floppy disk ready.".to_owned()
             }
-            Some(_) => "A drive was found, but it is not ready to write.".to_owned(),
+            Some(_) => "The drive is not ready to write.".to_owned(),
             None => "No floppy drive found. Plug in the floppy drive.".to_owned(),
         }
     }
@@ -257,6 +280,7 @@ impl FloppyWriterApp {
             };
             return;
         }
+        let before = self.items.len();
         for path in paths {
             if self.items.len() >= MAX_DISK_DESIGNS {
                 self.warnings.push(format!(
@@ -282,7 +306,9 @@ impl FloppyWriterApp {
             }
         }
         self.renumber_composed_slots();
-        self.status = format!("{} of {MAX_DISK_DESIGNS} designs", self.items.len());
+        if self.items.len() > before {
+            self.status = "Designs added. Check the menus, then write the floppy.".to_owned();
+        }
     }
 
     fn push_design(
@@ -293,7 +319,13 @@ impl FloppyWriterApp {
         menu: Option<u8>,
         slot: Option<u8>,
     ) {
-        let label = display_name(&design.name, &path);
+        let mut label = display_name(&design.name, &path);
+        if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
+            let suffix = format!(".{}", ext.to_ascii_lowercase());
+            if !label.to_ascii_lowercase().ends_with(&suffix) {
+                label.push_str(&suffix);
+            }
+        }
         let (hoop_warning, can_rotate) = hoop_status(&design);
         let thumbnail = Some(make_thumbnail(ctx, &design, &label));
         let index = self.items.len();
@@ -396,6 +428,7 @@ impl FloppyWriterApp {
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         self.busy = true;
+        self.busy_started = Some(Instant::now());
         self.progress = "Preparing the disk…".to_owned();
         self.status = self.progress.clone();
         let ctx = ctx.clone();
@@ -477,6 +510,7 @@ impl FloppyWriterApp {
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         self.busy = true;
+        self.busy_started = Some(Instant::now());
         self.progress = "Reading the floppy…".to_owned();
         self.status = self.progress.clone();
         let ctx = ctx.clone();
@@ -508,9 +542,7 @@ impl FloppyWriterApp {
         self.read_only = result.read_only;
         self.read_only_reason = result.reason.clone();
         self.status = if result.read_only {
-            result
-                .reason
-                .unwrap_or_else(|| "Opened read-only. Writing is turned off.".to_owned())
+            "This disk is read-only. Writing is turned off.".to_owned()
         } else {
             format!("Opened {} designs from the floppy.", self.items.len())
         };
@@ -536,7 +568,22 @@ impl FloppyWriterApp {
         self.write_clicked(ctx, true);
     }
 
+    fn finish_write_success(&mut self) {
+        self.busy = false;
+        self.busy_started = None;
+        self.hold_done_until = None;
+        self.progress.clear();
+        self.status = "Done. You can take the disk out.".to_owned();
+        self.dialog = Dialog::Done;
+    }
+
     fn poll_worker(&mut self, ctx: &egui::Context) {
+        if let Some(until) = self.hold_done_until {
+            if Instant::now() >= until {
+                self.finish_write_success();
+            }
+            return;
+        }
         let Some(rx) = self.worker.as_ref() else {
             return;
         };
@@ -547,14 +594,15 @@ impl FloppyWriterApp {
                     self.status = text;
                 }
                 Ok(WorkerMsg::Write(Ok(WriteOutcome::Done))) => {
-                    self.busy = false;
                     self.worker = None;
-                    self.progress.clear();
-                    self.status = "Done, you can take the disk out".to_owned();
-                    self.dialog = Dialog::Message {
-                        title: "Done".to_owned(),
-                        body: "Done, you can take the disk out.".to_owned(),
-                    };
+                    self.refresh_drives();
+                    let started = self.busy_started.unwrap_or_else(Instant::now);
+                    if self.test_mode && started.elapsed() < Duration::from_millis(1600) {
+                        self.hold_done_until = Some(started + Duration::from_millis(1600));
+                        self.progress = "Checking the written designs…".to_owned();
+                    } else {
+                        self.finish_write_success();
+                    }
                     break;
                 }
                 Ok(WorkerMsg::Write(Ok(WriteOutcome::NeedsReplaceConfirm { existing }))) => {
@@ -637,11 +685,19 @@ impl FloppyWriterApp {
 impl eframe::App for FloppyWriterApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if !self.style_ready {
+            apply_app_style(&ctx);
+            self.style_ready = true;
+        }
         self.poll_worker(&ctx);
         if !self.busy && self.last_drive_poll.elapsed() >= DRIVE_POLL {
             self.refresh_drives();
         }
-        ctx.request_repaint_after(DRIVE_POLL);
+        ctx.request_repaint_after(if self.hold_done_until.is_some() {
+            Duration::from_millis(100)
+        } else {
+            DRIVE_POLL
+        });
 
         if !self.busy && !ctx.input(|i| i.raw.dropped_files.is_empty()) {
             let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -655,28 +711,29 @@ impl eframe::App for FloppyWriterApp {
         }
 
         egui::Panel::top("header").show_inside(ui, |ui| {
-            ui.add_space(8.0);
-            if self.test_mode {
-                ui.colored_label(
-                    Color32::from_rgb(120, 50, 0),
-                    RichText::new("TEST MODE — pretend floppy, not a real drive").size(24.0).strong(),
-                );
-                if let Some(folder) = &self.test_folder {
-                    ui.label(format!("Folder: {}", folder.display()));
-                }
-            }
-            ui.heading(if self.test_mode { TEST_TITLE } else { APP_TITLE });
-            ui.label("Pick embroidery files, then write them to a floppy for the Designer 1.");
             ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading(APP_TITLE);
+                if self.test_mode {
+                    ui.colored_label(WARN, RichText::new("Test mode").strong());
+                }
+            });
+            ui.label("Add designs, check them, then write the floppy.");
+            if self.test_mode
+                && let Some(folder) = &self.test_folder
+            {
+                ui.label(format!("Pretend disk: {}", plain_path(folder)));
+            }
+            ui.add_space(4.0);
         });
 
         egui::Panel::bottom("footer").show_inside(ui, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         !self.busy && !self.read_only,
-                        egui::Button::new("Add designs").min_size(Vec2::new(180.0, 48.0)),
+                        egui::Button::new("Add designs").min_size(Vec2::new(150.0, 48.0)),
                     )
                     .clicked()
                     && let Some(paths) = FileDialog::new()
@@ -685,36 +742,57 @@ impl eframe::App for FloppyWriterApp {
                 {
                     self.add_paths(&ctx, paths);
                 }
+                if self.test_mode
+                    && ui
+                        .add_enabled(
+                            !self.busy && !self.read_only,
+                            egui::Button::new("Add sample designs").min_size(Vec2::new(180.0, 48.0)),
+                        )
+                        .clicked()
+                {
+                    self.add_paths(&ctx, sample_design_paths());
+                }
                 if ui
                     .add_enabled(
                         !self.busy,
-                        egui::Button::new("Open floppy").min_size(Vec2::new(180.0, 48.0)),
+                        egui::Button::new("Open floppy").min_size(Vec2::new(140.0, 48.0)),
                     )
                     .clicked()
                 {
                     self.request_open_floppy(&ctx);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let write = egui::Button::new(RichText::new("Write to floppy").size(26.0))
-                        .min_size(Vec2::new(260.0, 56.0));
-                    if ui
-                        .add_enabled(!self.read_only && !self.busy, write)
-                        .clicked()
-                    {
-                        self.write_clicked(&ctx, false);
-                    }
-                });
+                let write = egui::Button::new(
+                    RichText::new("Write to floppy")
+                        .size(22.0)
+                        .color(Color32::WHITE)
+                        .strong(),
+                )
+                .fill(Color32::from_rgb(11, 92, 171))
+                .min_size(Vec2::new(200.0, 52.0));
+                if ui
+                    .add_enabled(!self.read_only && !self.busy, write)
+                    .clicked()
+                {
+                    self.write_clicked(&ctx, false);
+                }
             });
             ui.add_space(4.0);
-            if self.busy {
-                ui.colored_label(OK_GREEN, RichText::new(&self.progress).strong());
-            } else {
-                ui.label(&self.status);
-            }
-            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if self.busy {
+                    ui.label("Working on the disk. Leave it in the drive.");
+                } else if self.status != self.drive_status() {
+                    ui.label(&self.status);
+                }
+                if self.undo_remove.is_some() && ui.button("Undo remove").clicked() {
+                    self.undo_last_remove(&ctx, 0);
+                }
+            });
+            ui.add_space(6.0);
         });
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
+            self.drive_card(ui);
+            ui.add_space(4.0);
             if let Some(reason) = &self.read_only_reason {
                 ui.colored_label(WARN, reason);
             }
@@ -726,113 +804,135 @@ impl eframe::App for FloppyWriterApp {
                 if ui.button("Clear messages").clicked() {
                     self.warnings.clear();
                 }
-                ui.separator();
             }
-            ui.horizontal(|ui| {
-                ui.label(format!("{} of {MAX_DISK_DESIGNS} designs", self.items.len()));
-                ui.separator();
-                ui.label("Six designs go in each of four menus, in this order.");
-            });
-            ui.horizontal(|ui| {
-                ui.label(if self.test_mode {
-                    "Pretend floppy:"
-                } else {
-                    "Floppy drive:"
-                });
-                if self.drives.is_empty() {
-                    ui.label("No floppy drive found");
-                }
-                for drive in &self.drives {
-                    let selected = self.selected_drive == Some(drive.letter);
-                    let text = if self.test_mode {
-                        format!("{}: pretend disk", drive.letter)
-                    } else {
-                        format!("{}:", drive.letter)
-                    };
-                    if ui.selectable_label(selected, text).clicked() {
-                        self.selected_drive = Some(drive.letter);
-                    }
-                }
-                ui.label("The drive list updates by itself.");
-            });
-            ui.separator();
+            if self.read_only {
+                ui.label(format!("{} designs on this disk.", self.items.len()));
+            } else {
+                ui.label(format!(
+                    "{} of {MAX_DISK_DESIGNS} designs. Six designs fill one menu.",
+                    self.items.len()
+                ));
+            }
 
             if self.items.is_empty() {
-                ui.add_space(40.0);
+                ui.add_space(36.0);
                 ui.vertical_centered(|ui| {
                     ui.heading("No designs yet");
                     ui.label("Drag design files into this window, or press Add designs.");
-                    ui.label("You can add PES, DST, VP3, JEF, EXP, SHV, HUS, and VIP files.");
+                    ui.label("PES, DST, VP3, JEF, EXP, SHV, HUS, and VIP files all work.");
                 });
                 return;
             }
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut remove = None;
-                let mut move_up = None;
-                let mut move_down = None;
+                let mut move_earlier = None;
+                let mut move_later = None;
                 let mut rotate = None;
-                let mut current_menu = 0u8;
-                for (idx, item) in self.items.iter().enumerate() {
-                    if item.menu != current_menu {
-                        current_menu = item.menu;
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(format!("Menu {current_menu}")).heading().strong());
-                    }
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            if let Some(texture) = &item.thumbnail {
-                                ui.image((texture.id(), Vec2::splat(THUMB as f32)));
-                            }
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&item.label).strong().size(22.0));
-                                ui.label(format!(
-                                    "Menu {}, spot {}   ·   {:.1} × {:.1} mm   ·   {} stitches",
-                                    item.menu,
-                                    item.slot,
-                                    item.design.stats().width as f32 * 0.1,
-                                    item.design.stats().height as f32 * 0.1,
-                                    item.design.stats().stitches
-                                ));
-                                if let Some(warning) = &item.hoop_warning {
-                                    ui.colored_label(WARN, warning);
-                                }
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add_enabled_ui(!self.read_only && !self.busy, |ui| {
-                                    if ui.button("Remove").clicked() {
-                                        remove = Some(idx);
-                                    }
-                                    if ui.button("Move down").clicked() {
-                                        move_down = Some(idx);
-                                    }
-                                    if ui.button("Move up").clicked() {
-                                        move_up = Some(idx);
-                                    }
-                                    if item.can_rotate && ui.button("Rotate to fit").clicked() {
-                                        rotate = Some(idx);
-                                    }
+                let menus = if self.read_only {
+                    self.items.iter().map(|item| item.menu).max().unwrap_or(1)
+                } else {
+                    ((self.items.len() + MAX_MENU_DESIGNS - 1) / MAX_MENU_DESIGNS).max(1) as u8
+                };
+                for menu in 1..=menus {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("Menu {menu}")).size(22.0).strong());
+                    let columns = if ui.available_width() < 920.0 { 2usize } else { 3usize };
+                    let card_w = ((ui.available_width() - 48.0) / columns as f32).max(160.0);
+                    egui::Grid::new(format!("menu-grid-{menu}-{columns}"))
+                        .num_columns(columns)
+                        .spacing([8.0, 8.0])
+                        .show(ui, |ui| {
+                            let last_slot = if self.read_only {
+                                self.items
+                                    .iter()
+                                    .filter(|item| item.menu == menu)
+                                    .map(|item| item.slot)
+                                    .max()
+                                    .unwrap_or(MAX_MENU_DESIGNS as u8)
+                                    .max(MAX_MENU_DESIGNS as u8)
+                            } else {
+                                MAX_MENU_DESIGNS as u8
+                            };
+                            let last_slot = last_slot.div_ceil(columns as u8) * columns as u8;
+                            for slot in 1..=last_slot {
+                                let found = self.items.iter().position(|item| {
+                                    item.menu == menu && item.slot == slot
                                 });
-                            });
+                                ui.group(|ui| {
+                                    ui.set_min_width(card_w);
+                                    ui.set_max_width(card_w);
+                                    ui.set_min_height(148.0);
+                                    ui.vertical(|ui| {
+                                        if let Some(idx) = found {
+                                            let item = &self.items[idx];
+                                            ui.horizontal(|ui| {
+                                                if let Some(texture) = &item.thumbnail {
+                                                    ui.image((texture.id(), Vec2::splat(72.0)));
+                                                }
+                                                ui.vertical(|ui| {
+                                                    ui.label(RichText::new(&item.label).strong().size(18.0));
+                                                    ui.label(format!("Spot {}", item.slot));
+                                                    let stats = item.design.stats();
+                                                    let width_mm = stats.width as f32 * 0.1;
+                                                    let height_mm = stats.height as f32 * 0.1;
+                                                    ui.label(format!(
+                                                        "{width_mm:.0}×{height_mm:.0} mm · {:.1}×{:.1} in",
+                                                        width_mm / 25.4,
+                                                        height_mm / 25.4
+                                                    ));
+                                                });
+                                            });
+                                            if item.hoop_warning.is_some() {
+                                                ui.colored_label(WARN, "Too big for the 150 × 240 mm hoop.");
+                                            }
+                                            ui.add_enabled_ui(!self.read_only && !self.busy, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    if ui.button("Earlier").clicked() {
+                                                        move_earlier = Some(idx);
+                                                    }
+                                                    if ui.button("Later").clicked() {
+                                                        move_later = Some(idx);
+                                                    }
+                                                    if ui.button("Remove").clicked() {
+                                                        remove = Some(idx);
+                                                    }
+                                                });
+                                                if item.can_rotate && ui.button("Rotate to fit").clicked() {
+                                                    rotate = Some(idx);
+                                                }
+                                            });
+                                        } else {
+                                            ui.label(RichText::new(format!("Spot {slot}")).weak());
+                                            ui.label("Empty");
+                                        }
+                                    });
+                                });
+                                if slot as usize % columns == 0 {
+                                    ui.end_row();
+                                }
+                            }
                         });
-                    });
                 }
                 if let Some(idx) = remove {
-                    self.items.remove(idx);
+                    let item = self.items.remove(idx);
+                    self.undo_remove = Some((idx, item));
                     self.renumber_composed_slots();
-                    self.status = format!("{} of {MAX_DISK_DESIGNS} designs", self.items.len());
+                    self.status = "A design was removed. You can undo that.".to_owned();
                 }
-                if let Some(idx) = move_up
+                if let Some(idx) = move_earlier
                     && idx > 0
                 {
                     self.items.swap(idx, idx - 1);
                     self.renumber_composed_slots();
+                    self.undo_remove = None;
                 }
-                if let Some(idx) = move_down
+                if let Some(idx) = move_later
                     && idx + 1 < self.items.len()
                 {
                     self.items.swap(idx, idx + 1);
                     self.renumber_composed_slots();
+                    self.undo_remove = None;
                 }
                 if let Some(idx) = rotate
                     && let Ok(Some(rotated)) = rotate_to_fit_hoop(&self.items[idx].design)
@@ -850,29 +950,70 @@ impl eframe::App for FloppyWriterApp {
         self.show_dialog(&ctx);
         if self.busy {
             egui::Modal::new(egui::Id::new("busy")).show(&ctx, |ui| {
-                ui.heading("Please wait");
+                ui.set_min_width(420.0);
+                ui.heading("Writing the floppy");
+                ui.add_space(8.0);
                 ui.label(&self.progress);
-                ui.label("Do not take the disk out yet.");
+                ui.label("Leave the disk in the drive until this finishes.");
+                ui.add_space(8.0);
+                ui.add(egui::ProgressBar::new(0.55).animate(true));
             });
         }
     }
 }
 
 impl FloppyWriterApp {
+    fn drive_card(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(self.drive_status()).size(20.0).strong());
+            if let Some(drive) = self.selected_volume_cached()
+                && let (Some(total), Some(free)) = (drive.total_bytes, drive.free_bytes)
+                && total > 0
+            {
+                let used = total.saturating_sub(free);
+                let fraction = (used as f32 / total as f32).clamp(0.0, 1.0);
+                ui.label(format!("{} KB free", free / 1024));
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(220.0, 16.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 4.0, Color32::from_rgb(220, 214, 204));
+                if fraction > 0.0 {
+                    let mut fill = rect;
+                    fill.set_width((rect.width() * fraction).max(8.0));
+                    ui.painter()
+                        .rect_filled(fill, 4.0, Color32::from_rgb(11, 92, 171));
+                }
+            }
+        });
+    }
+
+    fn undo_last_remove(&mut self, ctx: &egui::Context, index: usize) {
+        let Some((saved_index, item)) = self.undo_remove.take() else {
+            return;
+        };
+        let index = saved_index.min(self.items.len()).max(index.min(self.items.len()));
+        let _ = ctx;
+        self.items.insert(index, item);
+        self.renumber_composed_slots();
+        self.status = "The design is back in the list.".to_owned();
+    }
+
     fn show_dialog(&mut self, ctx: &egui::Context) {
         match &self.dialog {
             Dialog::None => {}
             Dialog::ConfirmOpen => {
                 egui::Modal::new(egui::Id::new("confirm-open")).show(ctx, |ui| {
+                    ui.set_min_width(460.0);
                     ui.heading("Open the floppy?");
+                    ui.add_space(6.0);
                     ui.label("Opening the floppy will replace the designs currently in this list.");
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
+                        if ui.button("Keep my list").clicked() {
+                            self.dialog = Dialog::None;
+                        }
                         if ui.button("Open the floppy").clicked() {
                             self.dialog = Dialog::None;
                             self.open_floppy(ctx);
-                        }
-                        if ui.button("Keep my list").clicked() {
-                            self.dialog = Dialog::None;
                         }
                     });
                 });
@@ -880,98 +1021,123 @@ impl FloppyWriterApp {
             Dialog::Replace { existing_count } => {
                 let count = *existing_count;
                 egui::Modal::new(egui::Id::new("replace")).show(ctx, |ui| {
+                    ui.set_min_width(520.0);
                     ui.heading("This disk already has designs");
+                    ui.add_space(6.0);
                     ui.label(format!(
                         "This floppy already has {count} designs. Writing will replace those menu designs."
                     ));
                     ui.label("Other files on the disk will be left alone.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Save a copy, then replace the designs").clicked() {
-                            self.dialog = Dialog::None;
-                            self.save_copy_then_replace(ctx);
-                        }
-                        if ui.button("Replace the designs on the disk").clicked() {
-                            self.dialog = Dialog::None;
-                            self.write_clicked(ctx, true);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.dialog = Dialog::None;
-                        }
-                    });
+                    ui.add_space(10.0);
+                    if ui.button("Keep the disk as it is").clicked() {
+                        self.dialog = Dialog::None;
+                        self.status = "The disk was left as it is.".to_owned();
+                    }
+                    if ui.button("Save a copy, then replace the designs").clicked() {
+                        self.dialog = Dialog::None;
+                        self.save_copy_then_replace(ctx);
+                    }
+                    if ui.button("Replace the designs on the disk").clicked() {
+                        self.dialog = Dialog::None;
+                        self.write_clicked(ctx, true);
+                    }
                 });
             }
             Dialog::Format { letter } => {
                 let letter = *letter;
                 egui::Modal::new(egui::Id::new("format")).show(ctx, |ui| {
+                    ui.set_min_width(480.0);
                     ui.heading("This disk needs to be formatted");
+                    ui.add_space(6.0);
                     if self.test_mode {
                         ui.label("The pretend disk is not ready to use. Test mode can format it.");
                     } else {
                         ui.label("The floppy is not ready to use. Windows can format it.");
                     }
                     ui.label("Formatting erases the disk. This app will not format unless you choose it.");
-                    ui.horizontal(|ui| {
-                        let label = if self.test_mode {
-                            "Format the pretend disk"
-                        } else {
-                            "Open the format window"
-                        };
-                        if ui.button(label).clicked() {
-                            match recheck_format_offer(self.catalog.as_ref(), letter) {
-                                Ok(FormatOffer::Allowed) => match self.formatter.prompt_format(letter) {
-                                    Ok(FormatOutcome::Formatted) => {
-                                        self.dialog = Dialog::None;
-                                        self.refresh_drives();
-                                        self.status = "The disk was formatted. You can write now.".to_owned();
-                                    }
-                                    Ok(FormatOutcome::Cancelled) => {
-                                        self.dialog = Dialog::None;
-                                        self.status = "The disk was not formatted.".to_owned();
-                                    }
-                                    Err(err) => {
-                                        self.dialog = Dialog::Message {
-                                            title: "Could not format".to_owned(),
-                                            body: friendly_error(&err),
-                                        };
-                                    }
-                                },
-                                Ok(FormatOffer::InsertDisk) => {
-                                    self.dialog = Dialog::Message {
-                                        title: "Put a disk in".to_owned(),
-                                        body: "Put a floppy disk in the drive, then try again.".to_owned(),
-                                    };
-                                }
-                                Ok(FormatOffer::AlreadyFormatted) => {
+                    ui.add_space(10.0);
+                    if ui.button("Keep the disk as it is").clicked() {
+                        self.dialog = Dialog::None;
+                    }
+                    let label = if self.test_mode {
+                        "Format the pretend disk"
+                    } else {
+                        "Open the format window"
+                    };
+                    if ui.button(label).clicked() {
+                        match recheck_format_offer(self.catalog.as_ref(), letter) {
+                            Ok(FormatOffer::Allowed) => match self.formatter.prompt_format(letter) {
+                                Ok(FormatOutcome::Formatted) => {
                                     self.dialog = Dialog::None;
                                     self.refresh_drives();
-                                    self.status = "The disk is ready. You can write now.".to_owned();
+                                    self.status = "The disk was formatted. You can write now.".to_owned();
                                 }
-                                Ok(FormatOffer::Refused(reject)) => {
-                                    self.dialog = Dialog::Message {
-                                        title: "Cannot format that drive".to_owned(),
-                                        body: reject.message(),
-                                    };
+                                Ok(FormatOutcome::Cancelled) => {
+                                    self.dialog = Dialog::None;
+                                    self.status = "The disk was not formatted.".to_owned();
                                 }
                                 Err(err) => {
                                     self.dialog = Dialog::Message {
-                                        title: "Could not check the drive".to_owned(),
+                                        title: "Could not format".to_owned(),
                                         body: friendly_error(&err),
                                     };
                                 }
+                            },
+                            Ok(FormatOffer::InsertDisk) => {
+                                self.dialog = Dialog::Message {
+                                    title: "Put a disk in".to_owned(),
+                                    body: "Put a floppy disk in the drive, then try again.".to_owned(),
+                                };
+                            }
+                            Ok(FormatOffer::AlreadyFormatted) => {
+                                self.dialog = Dialog::None;
+                                self.refresh_drives();
+                                self.status = "The disk is ready. You can write now.".to_owned();
+                            }
+                            Ok(FormatOffer::Refused(reject)) => {
+                                self.dialog = Dialog::Message {
+                                    title: "Cannot format that drive".to_owned(),
+                                    body: reject.message(),
+                                };
+                            }
+                            Err(err) => {
+                                self.dialog = Dialog::Message {
+                                    title: "Could not check the drive".to_owned(),
+                                    body: friendly_error(&err),
+                                };
                             }
                         }
-                        if ui.button("Cancel").clicked() {
-                            self.dialog = Dialog::None;
-                        }
-                    });
+                    }
+                });
+            }
+            Dialog::Done => {
+                egui::Modal::new(egui::Id::new("done")).show(ctx, |ui| {
+                    ui.set_min_width(420.0);
+                    ui.heading("Done");
+                    ui.add_space(6.0);
+                    ui.colored_label(
+                        Color32::from_rgb(16, 90, 40),
+                        RichText::new("The designs are on the floppy.").strong(),
+                    );
+                    ui.label("You can take the disk out.");
+                    ui.add_space(10.0);
+                    if ui
+                        .add(egui::Button::new("OK").min_size(Vec2::new(120.0, 44.0)))
+                        .clicked()
+                    {
+                        self.dialog = Dialog::None;
+                    }
                 });
             }
             Dialog::Message { title, body } => {
                 let title = title.clone();
                 let body = body.clone();
                 egui::Modal::new(egui::Id::new("message")).show(ctx, |ui| {
+                    ui.set_min_width(420.0);
                     ui.heading(title);
+                    ui.add_space(6.0);
                     ui.label(body);
+                    ui.add_space(10.0);
                     if ui.button("OK").clicked() {
                         self.dialog = Dialog::None;
                     }
@@ -981,16 +1147,37 @@ impl FloppyWriterApp {
     }
 }
 
+fn sample_design_paths() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        roots.push(dir.join("samples"));
+    }
+    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/floppy-writer-samples"));
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut paths: Vec<_> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| is_supported_design_path(path))
+            .collect();
+        paths.sort();
+        if !paths.is_empty() {
+            return paths;
+        }
+    }
+    Vec::new()
+}
+
 fn hoop_status(design: &Design) -> (Option<String>, bool) {
     if fits_designer_hoop(design) {
         return (None, false);
     }
-    let stats = design.stats();
-    let warning = format!(
-        "This design is {:.1} × {:.1} mm and does not fit the 150 × 240 mm hoop.",
-        stats.width as f32 * 0.1,
-        stats.height as f32 * 0.1
-    );
+    let warning = "Too big for the 150 × 240 mm hoop.".to_owned();
     let can_rotate = design.preflight().fits_rotated_90_hoop.as_deref() == Some("150x240");
     (Some(warning), can_rotate)
 }
@@ -1060,13 +1247,13 @@ fn draw_line(image: &mut ColorImage, x0: f32, y0: f32, x1: f32, y1: f32, color: 
         let y = (y0 + (y1 - y0) * t).round() as i32;
         if x >= 0 && y >= 0 && (x as usize) < image.size[0] && (y as usize) < image.size[1] {
             image.pixels[y as usize * image.size[0] + x as usize] = color;
-            for dx in [-1, 1] {
+            for dx in -2..=2 {
                 let nx = x + dx;
                 if nx >= 0 && (nx as usize) < image.size[0] {
                     image.pixels[y as usize * image.size[0] + nx as usize] = color;
                 }
             }
-            for dy in [-1, 1] {
+            for dy in -2..=2 {
                 let ny = y + dy;
                 if ny >= 0 && (ny as usize) < image.size[1] {
                     image.pixels[ny as usize * image.size[0] + x as usize] = color;
@@ -1074,6 +1261,11 @@ fn draw_line(image: &mut ColorImage, x0: f32, y0: f32, x1: f32, y1: f32, color: 
             }
         }
     }
+}
+
+fn plain_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
 }
 
 fn file_label(path: &Path) -> String {

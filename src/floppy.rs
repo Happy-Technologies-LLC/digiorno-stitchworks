@@ -893,12 +893,14 @@ impl TestDiskState {
 }
 
 /// Parsed floppy-writer command line. Test mode stays off unless `--test-floppy` is present.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LaunchOptions {
     pub test_floppy: Option<PathBuf>,
     pub test_disk: TestDiskState,
     pub paths: Vec<PathBuf>,
     pub help: bool,
+    /// Optional UI scale for checking the screens at 125% or 150%.
+    pub zoom: Option<f32>,
 }
 
 pub fn parse_floppy_writer_args<I, S>(args: I) -> Result<LaunchOptions>
@@ -911,11 +913,26 @@ where
     let mut saw_test_disk = false;
     let mut paths = Vec::new();
     let mut help = false;
+    let mut zoom = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let text = arg.as_ref().to_string_lossy();
         match text.as_ref() {
             "-h" | "--help" => help = true,
+            "--zoom" => {
+                let Some(value) = args.next() else {
+                    bail!("--zoom needs a number such as 1.25 or 1.5.");
+                };
+                let parsed: f32 = value
+                    .as_ref()
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--zoom needs a number such as 1.25 or 1.5."))?;
+                if !(1.0..=2.0).contains(&parsed) {
+                    bail!("--zoom must be between 1.0 and 2.0.");
+                }
+                zoom = Some(parsed);
+            }
             "--test-floppy" => {
                 let Some(folder) = args.next() else {
                     bail!("--test-floppy needs a folder path.");
@@ -943,6 +960,7 @@ where
         test_disk,
         paths,
         help,
+        zoom,
     })
 }
 
@@ -1069,17 +1087,36 @@ fn test_volume(session: &TestFloppySession) -> DriveVolume {
             media_present: true,
             media_absent: false,
         },
-        TestDiskState::Ready | TestDiskState::OverLimit => DriveVolume {
-            letter: TEST_FLOPPY_LETTER,
-            root: session.folder.clone(),
-            kind: DriveKind::Removable,
-            total_bytes: Some(TEST_FLOPPY_BYTES),
-            free_bytes: Some(TEST_FLOPPY_BYTES),
-            ready: true,
-            media_present: true,
-            media_absent: false,
-        },
+        TestDiskState::Ready | TestDiskState::OverLimit => {
+            let used = folder_bytes(&session.folder);
+            DriveVolume {
+                letter: TEST_FLOPPY_LETTER,
+                root: session.folder.clone(),
+                kind: DriveKind::Removable,
+                total_bytes: Some(TEST_FLOPPY_BYTES),
+                free_bytes: Some(TEST_FLOPPY_BYTES.saturating_sub(used)),
+                ready: true,
+                media_present: true,
+                media_absent: false,
+            }
+        }
     }
+}
+
+fn folder_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if child.is_dir() {
+            total = total.saturating_add(folder_bytes(&child));
+        } else if let Ok(meta) = entry.metadata() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
 }
 
 fn seed_over_limit_disk(folder: &Path) -> Result<()> {
@@ -1421,6 +1458,9 @@ mod tests {
         let parsed = parse_floppy_writer_args(["rose.pes", "leaf.dst"]).unwrap();
         assert!(parsed.test_floppy.is_none());
         assert_eq!(parsed.paths.len(), 2);
+        assert!(parsed.zoom.is_none());
+        let zoomed = parse_floppy_writer_args(["--zoom", "1.5", "rose.pes"]).unwrap();
+        assert_eq!(zoomed.zoom, Some(1.5));
         let err = parse_floppy_writer_args(["--test-disk", "empty"]).unwrap_err();
         assert!(err.to_string().contains("--test-floppy"));
     }

@@ -98,14 +98,24 @@ cargo run --bin floppy-writer -- --test-floppy ./pretend-floppy --test-disk over
 cargo run --bin floppy-writer -- --test-floppy ./pretend-floppy --test-disk unformatted
 ```
 
-On macOS, unzip the CI artifact and run:
+On macOS, unzip the CI artifact and double-click `Start-Test-Mode.command`. That opens test mode with the sample designs. Or run:
 
 ```bash
 chmod +x floppy-writer
-./floppy-writer --test-floppy ./pretend-floppy
+./floppy-writer --test-floppy ./pretend-floppy ./samples/*
 ```
 
 If macOS blocks the unsigned build, allow it in System Settings → Privacy & Security, or run `xattr -d com.apple.quarantine floppy-writer`.
+
+To build locally on an Apple Silicon Mac:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+cargo build --locked --release --bin floppy-writer
+./target/release/floppy-writer --test-floppy ./pretend-floppy ./assets/floppy-writer-samples/*
+```
+
+The sample designs in `assets/floppy-writer-samples` come from EmbroidePy/samples and are MIT licensed.
 
 ### Local Install
 

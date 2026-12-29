@@ -18,32 +18,17 @@ jobs:
         run: cargo build --locked --release --bin floppy-writer
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-      - name: Upload floppy-writer.exe
+      - name: Package Windows build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/samples | Out-Null
+          Copy-Item target/release/floppy-writer.exe dist/floppy-writer.exe
+          Copy-Item assets/floppy-writer-samples/* dist/samples/
+          Copy-Item README.md dist/README.md
+          Compress-Archive -Path dist/* -DestinationPath floppy-writer-windows.zip
+      - name: Upload floppy-writer Windows build
         uses: actions/upload-artifact@v4
         with:
           name: floppy-writer-windows
-          path: target/release/floppy-writer.exe
-          if-no-files-found: error
-
-  macos-portable:
-    runs-on: macos-13
-    steps:
-      - uses: actions/checkout@v6
-      - name: Test
-        run: cargo test --locked --lib
-      - name: Build floppy-writer
-        run: cargo build --locked --release --bin floppy-writer
-      - name: Package macOS build
-        run: |
-          mkdir -p dist
-          cp target/release/floppy-writer dist/floppy-writer
-          chmod +x dist/floppy-writer
-          cp README.md dist/README.md
-          cd dist
-          zip -r ../floppy-writer-macos.zip floppy-writer README.md
-      - name: Upload floppy-writer macOS build
-        uses: actions/upload-artifact@v4
-        with:
-          name: floppy-writer-macos
-          path: floppy-writer-macos.zip
+          path: floppy-writer-windows.zip
           if-no-files-found: error
