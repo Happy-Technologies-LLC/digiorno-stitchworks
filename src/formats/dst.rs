@@ -231,24 +231,24 @@ fn decode_dst_delta(b0: u8, b1: u8, b2: u8) -> (i32, i32) {
     if b0 & 0x02 != 0 { dx -= 1; }
     if b0 & 0x04 != 0 { dx += 9; }
     if b0 & 0x08 != 0 { dx -= 9; }
-    if b0 & 0x80 != 0 { dy -= 1; }
-    if b0 & 0x40 != 0 { dy += 1; }
-    if b0 & 0x20 != 0 { dy -= 9; }
-    if b0 & 0x10 != 0 { dy += 9; }
+    if b0 & 0x80 != 0 { dy += 1; }
+    if b0 & 0x40 != 0 { dy -= 1; }
+    if b0 & 0x20 != 0 { dy += 9; }
+    if b0 & 0x10 != 0 { dy -= 9; }
 
     if b1 & 0x01 != 0 { dx += 3; }
     if b1 & 0x02 != 0 { dx -= 3; }
     if b1 & 0x04 != 0 { dx += 27; }
     if b1 & 0x08 != 0 { dx -= 27; }
-    if b1 & 0x80 != 0 { dy -= 3; }
-    if b1 & 0x40 != 0 { dy += 3; }
-    if b1 & 0x20 != 0 { dy -= 27; }
-    if b1 & 0x10 != 0 { dy += 27; }
+    if b1 & 0x80 != 0 { dy += 3; }
+    if b1 & 0x40 != 0 { dy -= 3; }
+    if b1 & 0x20 != 0 { dy += 27; }
+    if b1 & 0x10 != 0 { dy -= 27; }
 
     if b2 & 0x04 != 0 { dx += 81; }
     if b2 & 0x08 != 0 { dx -= 81; }
-    if b2 & 0x20 != 0 { dy -= 81; }
-    if b2 & 0x10 != 0 { dy += 81; }
+    if b2 & 0x20 != 0 { dy += 81; }
+    if b2 & 0x10 != 0 { dy -= 81; }
 
     (dx, dy)
 }
@@ -273,16 +273,16 @@ fn encode_dst_record(mut dx: i32, mut dy: i32, ctrl: DstControl) -> [u8; 3] {
     if dx > 0 { b0 |= 0x01; }
     if dx < 0 { b0 |= 0x02; }
 
-    if dy > 40 { b2 |= 0x10; dy -= 81; }
-    if dy < -40 { b2 |= 0x20; dy += 81; }
-    if dy > 13 { b1 |= 0x10; dy -= 27; }
-    if dy < -13 { b1 |= 0x20; dy += 27; }
-    if dy > 4 { b0 |= 0x10; dy -= 9; }
-    if dy < -4 { b0 |= 0x20; dy += 9; }
-    if dy > 1 { b1 |= 0x40; dy -= 3; }
-    if dy < -1 { b1 |= 0x80; dy += 3; }
-    if dy > 0 { b0 |= 0x40; }
-    if dy < 0 { b0 |= 0x80; }
+    if dy > 40 { b2 |= 0x20; dy -= 81; }
+    if dy < -40 { b2 |= 0x10; dy += 81; }
+    if dy > 13 { b1 |= 0x20; dy -= 27; }
+    if dy < -13 { b1 |= 0x10; dy += 27; }
+    if dy > 4 { b0 |= 0x20; dy -= 9; }
+    if dy < -4 { b0 |= 0x10; dy += 9; }
+    if dy > 1 { b1 |= 0x80; dy -= 3; }
+    if dy < -1 { b1 |= 0x40; dy += 3; }
+    if dy > 0 { b0 |= 0x80; }
+    if dy < 0 { b0 |= 0x40; }
 
     [b0, b1, b2]
 }
@@ -306,6 +306,15 @@ fn split_dst_delta(dx: i32, dy: i32) -> Vec<(i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tajima spec: b0 bit 7 is Y+1 and bit 6 is Y-1, with +Y up.
+    #[test]
+    fn y_axis_sign_matches_tajima_spec() {
+        assert_eq!(decode_dst_delta(0x80, 0x00, 0x03), (0, 1));
+        assert_eq!(decode_dst_delta(0x40, 0x00, 0x03), (0, -1));
+        assert_eq!(decode_dst_delta(0x00, 0x00, 0x23), (0, 81));
+    }
+
     use crate::model::Thread;
 
     #[test]

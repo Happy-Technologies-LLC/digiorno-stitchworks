@@ -136,7 +136,10 @@ pub fn load_disk_designs(
     let root_dir = root_dir.as_ref();
     let paths = discover_design_files(root_dir)?;
     if paths.is_empty() {
-        bail!("no SVG or JSON files found in {}", root_dir.display());
+        bail!(
+            "no embroidery design files found in {}",
+            root_dir.display()
+        );
     }
     if paths.len() > MAX_DISK_DESIGNS {
         bail!(
@@ -1096,7 +1099,7 @@ mod tests {
         let dir = temp_test_dir("empty");
         fs::create_dir_all(&dir).unwrap();
         let err = export_disk(&dir, &DiskExportOptions::default()).unwrap_err();
-        assert!(err.to_string().contains("no SVG or JSON files"));
+        assert!(err.to_string().contains("no embroidery design files"));
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,0 +1,26 @@
+name: Floppy Writer
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test
+        run: cargo test --locked --lib
+      - name: Build portable floppy-writer
+        run: cargo build --locked --release --bin floppy-writer
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Upload floppy-writer.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: floppy-writer-windows
+          path: target/release/floppy-writer.exe
+          if-no-files-found: error

@@ -150,7 +150,8 @@ pub fn read_pes(bytes: &[u8], fallback_name: &str) -> Result<Design> {
         ));
     }
 
-    let stream = &pec[532..];
+    // Stitches start 16 bytes into the block at 512. Brother files open with a 4-byte long jump here.
+    let stream = &pec[528..];
     let mut points = Vec::new();
     let mut i = 0usize;
     let mut x = 0i32;
@@ -366,8 +367,8 @@ pub fn write_pes(design: &Design) -> Result<Vec<u8>> {
     }
     out.extend_from_slice(&pec_header);
 
-    // 20-byte PEC stitch-stream header (bytes 512..532 of PEC block)
-    let graphic_offset = (20 + stitch_bytes.len()) as u32;
+    // 16-byte PEC stitch-stream header (bytes 512..528 of PEC block)
+    let graphic_offset = (16 + stitch_bytes.len()) as u32;
     out.extend_from_slice(&[0x00, 0x00]);
     out.push((graphic_offset & 0xFF) as u8);
     out.push(((graphic_offset >> 8) & 0xFF) as u8);
@@ -376,11 +377,6 @@ pub fn write_pes(design: &Design) -> Result<Vec<u8>> {
     out.extend_from_slice(&width_u16.to_le_bytes());
     out.extend_from_slice(&height_u16.to_le_bytes());
     out.extend_from_slice(&[0xE0, 0x01, 0xB0, 0x01]);
-    let x_org = (0x9000u16).wrapping_add((-min_x).clamp(-2047, 2047) as i16 as u16);
-    let y_org = (0x9000u16).wrapping_add((-min_y).clamp(-2047, 2047) as i16 as u16);
-    out.extend_from_slice(&x_org.to_be_bytes());
-    out.extend_from_slice(&y_org.to_be_bytes());
-
     out.extend_from_slice(&stitch_bytes);
 
     // PEC 48x38 1bpp thumbnails: 1 composite + 1 per color stop (228 bytes each).

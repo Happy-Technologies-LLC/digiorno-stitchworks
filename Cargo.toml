@@ -37,7 +37,7 @@ ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
 ureq = { version = "3.5", default-features = false, features = ["native-tls"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 pollster = "0.4"
@@ -61,3 +61,7 @@ path = "src/bin/designer1-gui.rs"
 [[bin]]
 name = "designer1-gotek"
 path = "src/bin/designer1-gotek.rs"
+
+[[bin]]
+name = "floppy-writer"
+path = "src/bin/floppy-writer.rs"

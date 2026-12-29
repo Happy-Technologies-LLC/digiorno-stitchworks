@@ -41,9 +41,11 @@ fn helper_waits_for_parent_pipe_then_replaces_and_restarts() {
         fs::read(stage.path().join("previous-executable")).unwrap(),
         old
     );
+    let marker = dir.path().join("marker");
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !dir.path().join("marker").exists() && Instant::now() < deadline {
+    // `printf restarted > marker` creates the file before the bytes land, so wait for the contents.
+    while fs::read(&marker).ok().as_deref() != Some(b"restarted") && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(fs::read(dir.path().join("marker")).unwrap(), b"restarted");
+    assert_eq!(fs::read(&marker).unwrap(), b"restarted");
 }

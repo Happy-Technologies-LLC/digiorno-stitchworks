@@ -19,6 +19,8 @@ pub mod cli;
 pub mod color;
 pub mod density;
 pub mod disk;
+pub mod floppy;
+pub mod floppy_writer;
 pub mod formats;
 pub mod gotek;
 pub mod gui;

@@ -1,14 +1,17 @@
-//! Universal embroidery stitch-format codecs (DST, PES, JEF, EXP, VP3, and Ink/Stitch JSON).
+//! Universal embroidery stitch-format codecs (DST, PES, JEF, EXP, VP3, HUS, VIP, and Ink/Stitch JSON).
 //!
 //! All readers normalize into the shared [`Design`] coordinate space (centered or raw
 //! Cartesian `0.1 mm` units, `+X` right, `+Y` up) and integrate directly with the CLI,
 //! Designer 1 Studio GUI, and disk folder discovery.
 
 pub mod dst;
+pub mod emb_compress;
 pub mod exp;
+pub mod hus;
 pub mod jef;
 pub mod json_export;
 pub mod pes;
+pub mod vip;
 pub mod vp3;
 
 use crate::color::Rgb;
@@ -27,6 +30,8 @@ pub enum EmbroideryFormat {
     Jef,
     Exp,
     Vp3,
+    Hus,
+    Vip,
     Json,
     Svg,
 }
@@ -42,6 +47,8 @@ impl EmbroideryFormat {
             "jef" => Some(Self::Jef),
             "exp" => Some(Self::Exp),
             "vp3" => Some(Self::Vp3),
+            "hus" => Some(Self::Hus),
+            "vip" => Some(Self::Vip),
             "json" => Some(Self::Json),
             "svg" => Some(Self::Svg),
             _ => None,
@@ -56,6 +63,8 @@ impl EmbroideryFormat {
             Self::Jef => "jef",
             Self::Exp => "exp",
             Self::Vp3 => "vp3",
+            Self::Hus => "hus",
+            Self::Vip => "vip",
             Self::Json => "json",
             Self::Svg => "svg",
         }
@@ -69,6 +78,8 @@ impl EmbroideryFormat {
             Self::Jef => "Janome (JEF)",
             Self::Exp => "Melco / Bernina (EXP)",
             Self::Vp3 => "Husqvarna Viking (VP3)",
+            Self::Hus => "Husqvarna Viking (HUS)",
+            Self::Vip => "Husqvarna Viking (VIP)",
             Self::Json => "Ink/Stitch JSON",
             Self::Svg => "SVG Vector Design",
         }
@@ -76,14 +87,17 @@ impl EmbroideryFormat {
 
     /// True for binary embroidery stitch formats handled by `crate::formats`.
     pub const fn is_external_stitch_format(self) -> bool {
-        matches!(self, Self::Dst | Self::Pes | Self::Jef | Self::Exp | Self::Vp3)
+        matches!(
+            self,
+            Self::Dst | Self::Pes | Self::Jef | Self::Exp | Self::Vp3 | Self::Hus | Self::Vip
+        )
     }
 }
 
 /// Supported file extensions for design loading & file pickers.
 pub const ALL_SUPPORTED_EXTENSIONS: &[&str] = &[
     "svg", "SVG", "json", "JSON", "shv", "SHV", "pes", "PES", "dst", "DST", "vp3", "VP3", "jef",
-    "JEF", "exp", "EXP",
+    "JEF", "exp", "EXP", "hus", "HUS", "vip", "VIP",
 ];
 
 /// Return true if `path` has any supported embroidery or SVG extension.
@@ -91,7 +105,7 @@ pub fn is_supported_design_path(path: &Path) -> bool {
     EmbroideryFormat::from_path(path).is_some()
 }
 
-/// Load an external binary stitch file (`.dst`, `.pes`, `.jef`, `.exp`, `.vp3`), applying
+/// Load an external binary stitch file (`.dst`, `.pes`, `.jef`, `.exp`, `.vp3`, `.hus`, `.vip`), applying
 /// companion `.edr`/`.inf` thread colors (when present) and [`LoadOptions`] scaling/centering.
 pub fn load_external_stitch_file(path: &Path, options: &LoadOptions) -> Result<Design> {
     let format = EmbroideryFormat::from_path(path)
@@ -110,6 +124,8 @@ pub fn load_external_stitch_file(path: &Path, options: &LoadOptions) -> Result<D
         EmbroideryFormat::Jef => jef::read_jef(&bytes, fallback_name)?,
         EmbroideryFormat::Exp => exp::read_exp(&bytes, fallback_name)?,
         EmbroideryFormat::Vp3 => vp3::read_vp3(&bytes, fallback_name)?,
+        EmbroideryFormat::Hus => hus::read_hus(&bytes, fallback_name)?,
+        EmbroideryFormat::Vip => vip::read_vip(&bytes, fallback_name)?,
         _ => unreachable!(),
     };
 
@@ -122,7 +138,20 @@ pub fn load_external_stitch_file(path: &Path, options: &LoadOptions) -> Result<D
         }
     }
 
+    ensure_leading_jump(&mut design.points);
     apply_load_options(design, options)
+}
+
+/// Travel to the first needle position with a jump. Without this, a file whose first record is a
+/// stitch sews a stray line from the hoop center once the design is centered.
+fn ensure_leading_jump(points: &mut Vec<StitchPoint>) {
+    let first = points.iter().find(|p| p.command.is_positioning_move());
+    if let Some(p) = first
+        && p.command.is_drawn_stitch()
+    {
+        let (x, y) = (p.x, p.y);
+        points.insert(0, StitchPoint { x, y, command: StitchCommand::Jump });
+    }
 }
 
 /// Apply uniform scaling and optional centering to a stitch [`Design`].

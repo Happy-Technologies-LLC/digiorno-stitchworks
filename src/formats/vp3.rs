@@ -124,7 +124,6 @@ fn parse_vp3_color_block(
     let start_dy = cur.read_i32be()?;
     let color_parts = cur.read_u8()?;
     let _transition = cur.read_u8()?;
-    let _table_size = cur.read_u8()?;
 
     let mut rgb = Rgb::new(0, 0, 0);
     let mut got_rgb = false;
@@ -132,12 +131,11 @@ fn parse_vp3_color_block(
         if cur.pos + 6 > block_end {
             bail!("truncated VP3 color entry");
         }
-        let _parts_count = cur.read_u8()?;
         let r = cur.read_u8()?;
         let g = cur.read_u8()?;
         let b = cur.read_u8()?;
-        let _part_type = cur.read_u8()?;
-        let _part_len = cur.read_u8()?;
+        let _parts = cur.read_u8()?;
+        let _color_length = cur.read_u16be()?;
         if !got_rgb {
             rgb = Rgb::new(r, g, b);
             got_rgb = true;
@@ -353,8 +351,8 @@ mod tests {
         let mut color_block = Vec::new();
         color_block.extend_from_slice(&0i32.to_be_bytes()); // start_dx
         color_block.extend_from_slice(&0i32.to_be_bytes()); // start_dy
-        color_block.extend_from_slice(&[1, 0, 1]); // 1 color part
-        color_block.extend_from_slice(&[1, 14, 95, 187, 0, 0]); // RGB(14, 95, 187)
+        color_block.extend_from_slice(&[1, 0]); // 1 color, no transition
+        color_block.extend_from_slice(&[14, 95, 187, 1, 0, 0]); // RGB(14, 95, 187), parts, u16 length
         color_block.extend_from_slice(&[0, 40]); // type, weight
         write_ascii_pascal(&mut color_block, "3622");
         write_ascii_pascal(&mut color_block, "Viking Blue");
