@@ -927,7 +927,8 @@ impl eframe::App for FloppyWriterApp {
                 .frame(dialog_frame())
                 .show(&ctx, |ui| {
                     let reading = self.progress.starts_with("Reading");
-                    ui.set_min_width(440.0);
+                    ui.set_min_width(DIALOG_WIDTH);
+                    ui.set_max_width(DIALOG_WIDTH);
                     ui.label(
                         RichText::new(if reading {
                             "Reading the floppy"
@@ -1556,9 +1557,11 @@ fn dialog_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(24))
 }
 
+const DIALOG_WIDTH: f32 = 680.0;
+
 fn dialog_body(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.set_min_width(460.0);
-    ui.set_max_width(520.0);
+    ui.set_min_width(DIALOG_WIDTH);
+    ui.set_max_width(DIALOG_WIDTH);
     ui.label(RichText::new(title).font(bold(26.0)));
     ui.add_space(12.0);
     add(ui);
@@ -1566,6 +1569,7 @@ fn dialog_body(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) 
 }
 
 fn dialog_actions(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.set_min_width(DIALOG_WIDTH);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
 }
 
