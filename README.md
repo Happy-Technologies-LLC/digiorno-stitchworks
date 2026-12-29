@@ -55,6 +55,7 @@ This repository builds three user-facing binaries plus a compatibility CLI entry
 - `designer1-cli`: CLI-only entrypoint for design conversion, validation, preview, and disk export
 - `designer1-gui`: GUI-only entrypoint
 - `designer1-gotek`: lower-level Gotek and FAT12 image management CLI
+- `floppy-writer`: one-screen Windows app that writes selected designs to a Designer 1 floppy
 
 ## Build
 

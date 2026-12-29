@@ -628,7 +628,7 @@ pub fn load_svg_design_file(path: impl AsRef<Path>, options: &LoadOptions) -> Re
     Ok(compile_svg_file(path, options, None)?.design)
 }
 
-/// Load a design from `.svg`, `.json` (Ink/Stitch), `.shv`, `.pes`, `.dst`, `.vp3`, `.jef`, or `.exp`.
+/// Load a design from `.svg`, `.json` (Ink/Stitch), `.shv`, `.pes`, `.dst`, `.vp3`, `.jef`, `.exp`, `.hus`, or `.vip`.
 pub fn load_design_source_file(path: impl AsRef<Path>, options: &LoadOptions) -> Result<Design> {
     let path = path.as_ref();
     match crate::formats::EmbroideryFormat::from_path(path) {
