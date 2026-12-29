@@ -66,7 +66,13 @@ pub fn read_vp3(bytes: &[u8], fallback_name: &str) -> Result<Design> {
                 break;
             }
             let color_len = ccur.read_u32be()? as usize;
-            let color_end = (ccur.pos + color_len).min(design_end);
+            // A false `00 05 00` can appear in UTF-16 header text. Reject lengths that
+            // do not fit, and on a failed parse advance by one byte so the real tag is not skipped.
+            if color_len == 0 || ccur.pos + color_len > design_end {
+                color_pos += c_rel + 1;
+                continue;
+            }
+            let color_end = ccur.pos + color_len;
             if parse_vp3_color_block(
                 &mut ccur,
                 color_end,
@@ -81,7 +87,7 @@ pub fn read_vp3(bytes: &[u8], fallback_name: &str) -> Result<Design> {
             {
                 color_pos = color_end;
             } else {
-                color_pos = color_pos + c_rel + 3;
+                color_pos += c_rel + 1;
             }
         }
         cur.pos = design_end;
@@ -191,34 +197,26 @@ fn parse_vp3_color_block(
         if a == 0x80 {
             match b {
                 0x01 => {
-                    // Long 16-bit relative move (followed by 0x80 0x02).
+                    // Long 16-bit stitch. pyembroidery treats these as stitches, not jumps,
+                    // and always skips the two trailing bytes (usually 0x80 0x02).
                     if cur.pos + 4 > stitch_end {
                         break;
                     }
                     let dx = cur.read_i16be()? as i32;
                     let dy = cur.read_i16be()? as i32;
-                    if cur.pos + 2 <= stitch_end
-                        && cur.bytes[cur.pos] == 0x80
-                        && cur.bytes[cur.pos + 1] == 0x02
-                    {
+                    if cur.pos + 2 <= stitch_end {
                         cur.skip(2)?;
                     }
                     x += dx;
                     y -= dy;
-                    let is_jump = dx.abs() > 127 || dy.abs() > 127;
                     points.push(StitchPoint {
                         x,
                         y,
-                        command: if is_jump {
-                            StitchCommand::Jump
-                        } else {
-                            StitchCommand::Stitch
-                        },
+                        command: StitchCommand::Stitch,
                     });
                 }
                 0x02 => {
-                    // End of stitch block.
-                    break;
+                    // Seen after 0x80 0x01. Alone it has no effect and is not end-of-block.
                 }
                 0x03 => {
                     points.push(StitchPoint {
@@ -396,5 +394,106 @@ mod tests {
 
         let shv = build_shv(&design, &ShvOptions::default()).unwrap();
         validate_generated_shv(&shv).unwrap();
+    }
+
+    #[test]
+    fn long_vp3_stitches_are_kept_after_the_jump_marker() {
+        let mut color_block = Vec::new();
+        color_block.extend_from_slice(&0i32.to_be_bytes());
+        color_block.extend_from_slice(&0i32.to_be_bytes());
+        color_block.extend_from_slice(&[1, 0]);
+        color_block.extend_from_slice(&[14, 95, 187, 1, 0, 0]);
+        color_block.extend_from_slice(&[0, 40]);
+        write_ascii_pascal(&mut color_block, "3622");
+        write_ascii_pascal(&mut color_block, "Viking Blue");
+        write_ascii_pascal(&mut color_block, "Isacord");
+        color_block.extend_from_slice(&[0u8; 8]);
+
+        // Two long stitches encoded as 0x80 0x01, each followed by 0x80 0x02.
+        // Stopping at the first 0x80 0x02 used to drop the second stitch and fail the file.
+        let stitch_payload = vec![
+            0x0A, 0xF6, 0x00, 0x80, 0x01, 0x00, 0x96, 0x00, 0x32, 0x80, 0x02, 0x80, 0x01, 0x00, 0x64,
+            0x00, 0x28, 0x80, 0x02,
+        ];
+        color_block.extend_from_slice(&[0x00, 0x01, 0x00]);
+        color_block.extend_from_slice(&(stitch_payload.len() as u32).to_be_bytes());
+        color_block.extend_from_slice(&stitch_payload);
+
+        let mut design_block = Vec::new();
+        design_block.extend_from_slice(&0i32.to_be_bytes());
+        design_block.extend_from_slice(&0i32.to_be_bytes());
+        design_block.push(0);
+        design_block.extend_from_slice(&[0x00, 0x05, 0x00]);
+        design_block.extend_from_slice(&(color_block.len() as u32).to_be_bytes());
+        design_block.extend_from_slice(&color_block);
+
+        let mut outer = Vec::new();
+        write_utf16be_pascal(&mut outer, "Long stitches");
+        outer.extend_from_slice(&[0u8; 40]);
+        outer.extend_from_slice(&[0x00, 0x03, 0x00]);
+        outer.extend_from_slice(&(design_block.len() as u32).to_be_bytes());
+        outer.extend_from_slice(&design_block);
+
+        let mut vp3 = Vec::new();
+        vp3.extend_from_slice(b"%vsm%\0");
+        write_utf16be_pascal(&mut vp3, "Designer1Test");
+        vp3.extend_from_slice(&[0x00, 0x02, 0x00]);
+        vp3.extend_from_slice(&(outer.len() as u32).to_be_bytes());
+        vp3.extend_from_slice(&outer);
+
+        let design = read_vp3(&vp3, "fallback").unwrap();
+        let drawn: Vec<(i32, i32)> = design
+            .points
+            .iter()
+            .filter(|p| p.command.is_drawn_stitch())
+            .map(|p| (p.x, p.y))
+            .collect();
+        assert_eq!(drawn, vec![(150, -50), (250, -90)]);
+    }
+
+    #[test]
+    fn skips_false_color_tag_inside_header_text() {
+        let mut color_block = Vec::new();
+        color_block.extend_from_slice(&0i32.to_be_bytes());
+        color_block.extend_from_slice(&0i32.to_be_bytes());
+        color_block.extend_from_slice(&[1, 0]);
+        color_block.extend_from_slice(&[14, 95, 187, 1, 0, 0]);
+        color_block.extend_from_slice(&[0, 40]);
+        write_ascii_pascal(&mut color_block, "3622");
+        write_ascii_pascal(&mut color_block, "Viking Blue");
+        write_ascii_pascal(&mut color_block, "Isacord");
+        color_block.extend_from_slice(&[0u8; 8]);
+        let stitch_payload = vec![0x0A, 0xF6, 0x00, 30, 0, 0, (-30i8) as u8, 0x80, 0x02];
+        color_block.extend_from_slice(&[0x00, 0x01, 0x00]);
+        color_block.extend_from_slice(&(stitch_payload.len() as u32).to_be_bytes());
+        color_block.extend_from_slice(&stitch_payload);
+
+        let mut design_block = Vec::new();
+        design_block.extend_from_slice(&0i32.to_be_bytes());
+        design_block.extend_from_slice(&0i32.to_be_bytes());
+        design_block.push(0);
+        // UTF-16 "e" plus a stray 0x05 produces a false 00 05 00 before the real color tag.
+        design_block.extend_from_slice(&[0x00, 0x65, 0x00, 0x05]);
+        design_block.extend_from_slice(&[0x00, 0x05, 0x00]);
+        design_block.extend_from_slice(&(color_block.len() as u32).to_be_bytes());
+        design_block.extend_from_slice(&color_block);
+
+        let mut outer = Vec::new();
+        write_utf16be_pascal(&mut outer, "False tag");
+        outer.extend_from_slice(&[0u8; 40]);
+        outer.extend_from_slice(&[0x00, 0x03, 0x00]);
+        outer.extend_from_slice(&(design_block.len() as u32).to_be_bytes());
+        outer.extend_from_slice(&design_block);
+
+        let mut vp3 = Vec::new();
+        vp3.extend_from_slice(b"%vsm%\0");
+        write_utf16be_pascal(&mut vp3, "Designer1Test");
+        vp3.extend_from_slice(&[0x00, 0x02, 0x00]);
+        vp3.extend_from_slice(&(outer.len() as u32).to_be_bytes());
+        vp3.extend_from_slice(&outer);
+
+        let design = read_vp3(&vp3, "fallback").unwrap();
+        assert_eq!(design.threads.len(), 1);
+        assert!(design.points.iter().any(|p| p.command.is_drawn_stitch()));
     }
 }
