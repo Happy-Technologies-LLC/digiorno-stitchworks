@@ -414,6 +414,11 @@ pub fn write_plan_to_store(
     Ok(WriteOutcome::Done)
 }
 
+/// Bytes that a new write will replace, so a fullness estimate can subtract them.
+pub fn replaceable_menu_bytes(root: &Path) -> u64 {
+    existing_menu_bytes(&FsFloppyStore::new(root)).unwrap_or(0)
+}
+
 fn existing_menu_bytes(store: &dyn FloppyStore) -> Result<u64> {
     let mut total = 0u64;
     if store.exists(Path::new(ROOT_MENU_FILE)) {
@@ -513,15 +518,44 @@ pub fn load_design_for_writer(path: &Path) -> Result<Design> {
 
 pub fn display_name(internal: &str, path: &Path) -> String {
     let trimmed = internal.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("untitled") {
+    let raw = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("untitled") {
         path.file_stem()
             .and_then(|s| s.to_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Design")
-            .to_owned()
     } else {
-        trimmed.to_owned()
+        trimmed
+    };
+    friendly_design_label(&strip_design_extension(raw))
+}
+
+fn friendly_design_label(name: &str) -> String {
+    if !(name.contains('-') || name.contains('_')) {
+        return name.to_owned();
     }
+    name.replace(['-', '_'], " ")
+        .split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn strip_design_extension(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    for ext in [
+        ".dst", ".pes", ".hus", ".vip", ".vp3", ".jef", ".exp", ".shv", ".svg", ".json",
+    ] {
+        if lower.ends_with(ext) && name.len() > ext.len() {
+            return name[..name.len() - ext.len()].trim().to_owned();
+        }
+    }
+    name.to_owned()
 }
 
 pub fn fits_designer_hoop(design: &Design) -> bool {
@@ -901,6 +935,8 @@ pub struct LaunchOptions {
     pub help: bool,
     /// Optional UI scale for checking the screens at 125% or 150%.
     pub zoom: Option<f32>,
+    /// Optional window size, as WIDTHxHEIGHT, for checking small laptop screens.
+    pub window_size: Option<(f32, f32)>,
 }
 
 pub fn parse_floppy_writer_args<I, S>(args: I) -> Result<LaunchOptions>
@@ -914,11 +950,31 @@ where
     let mut paths = Vec::new();
     let mut help = false;
     let mut zoom = None;
+    let mut window_size = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let text = arg.as_ref().to_string_lossy();
         match text.as_ref() {
             "-h" | "--help" => help = true,
+            "--size" => {
+                let Some(value) = args.next() else {
+                    bail!("--size needs WIDTHxHEIGHT, such as 1280x720.");
+                };
+                let text = value.as_ref().to_string_lossy();
+                let Some((width, height)) = text.split_once(['x', 'X']) else {
+                    bail!("--size needs WIDTHxHEIGHT, such as 1280x720.");
+                };
+                let width: f32 = width
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--size needs WIDTHxHEIGHT, such as 1280x720."))?;
+                let height: f32 = height
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--size needs WIDTHxHEIGHT, such as 1280x720."))?;
+                if width < 640.0 || height < 480.0 {
+                    bail!("--size must be at least 640x480.");
+                }
+                window_size = Some((width, height));
+            }
             "--zoom" => {
                 let Some(value) = args.next() else {
                     bail!("--zoom needs a number such as 1.25 or 1.5.");
@@ -961,6 +1017,7 @@ where
         paths,
         help,
         zoom,
+        window_size,
     })
 }
 
@@ -1135,31 +1192,54 @@ fn seed_over_limit_disk(folder: &Path) -> Result<()> {
                 command: crate::model::StitchCommand::Jump,
             },
             crate::model::StitchPoint {
-                x: 40,
+                x: 400,
                 y: 0,
                 command: crate::model::StitchCommand::Stitch,
             },
             crate::model::StitchPoint {
-                x: 40,
-                y: 40,
+                x: 400,
+                y: 400,
                 command: crate::model::StitchCommand::Stitch,
             },
             crate::model::StitchPoint {
                 x: 0,
-                y: 40,
+                y: 400,
                 command: crate::model::StitchCommand::Stitch,
             },
             crate::model::StitchPoint {
                 x: 0,
-                y: 40,
-                command: crate::model::StitchCommand::End,
+                y: 0,
+                command: crate::model::StitchCommand::Stitch,
             },
         ],
     };
-    let bytes = crate::shv::build_shv(&design, &crate::shv::ShvOptions::default())?;
+    let mut points = design.points;
+    let mut y = 40;
+    while y < 400 {
+        points.push(crate::model::StitchPoint {
+            x: 0,
+            y,
+            command: crate::model::StitchCommand::Stitch,
+        });
+        points.push(crate::model::StitchPoint {
+            x: 400,
+            y,
+            command: crate::model::StitchCommand::Stitch,
+        });
+        y += 40;
+    }
+    points.push(crate::model::StitchPoint {
+        x: 400,
+        y: 400,
+        command: crate::model::StitchCommand::End,
+    });
+    let design = Design { points, ..design };
     let menu = folder.join("MENU_01");
     fs::create_dir_all(&menu)?;
     for slot in 1..=7u8 {
+        let mut named = design.clone();
+        named.name = format!("Square {slot}");
+        let bytes = crate::shv::build_shv(&named, &crate::shv::ShvOptions::default())?;
         fs::write(menu.join(format!("DES01_{slot:02}.SHV")), &bytes)?;
     }
     Ok(())
@@ -1373,6 +1453,12 @@ mod tests {
         );
         assert_eq!(display_name("  ", Path::new("Leaf.hus")), "Leaf");
         assert_eq!(display_name("Star", Path::new("ignored.dst")), "Star");
+        assert_eq!(display_name("Rose.pes", Path::new("ignored.dst")), "Rose");
+        assert_eq!(display_name("Untitled", Path::new("Heart.dst")), "Heart");
+        assert_eq!(
+            display_name("Untitled", Path::new("wide-banner.pes")),
+            "Wide Banner"
+        );
     }
 
     #[test]

@@ -35,10 +35,8 @@ pub fn read_dst(bytes: &[u8], fallback_name: &str) -> Result<Design> {
         if b0 == 0x00 && b1 == 0x00 && b2 == 0xF3 {
             break;
         }
-        if b0 == 0x1A {
-            break;
-        }
-
+        // A lone 0x1A can follow the last record. Inside a 3-byte record, 0x1A is
+        // ordinary stitch data and must not stop the read.
         let (dx, dy) = decode_dst_delta(b0, b1, b2);
         x += dx;
         y += dy;
@@ -356,5 +354,35 @@ mod tests {
             .map(|p| (p.x, p.y))
             .collect();
         assert_eq!(stitched, vec![(0, 0), (50, 25), (100, -40), (-200, 180), (-160, 210)]);
+    }
+
+    #[test]
+    fn dst_keeps_reading_when_a_stitch_record_starts_with_0x1a() {
+        let design = Design {
+            name: "Heart".to_owned(),
+            threads: vec![Thread::from_parts(Some("#b41e1e".to_owned()), None, None, None)],
+            points: vec![
+                StitchPoint { x: 0, y: 0, command: StitchCommand::Stitch },
+                StitchPoint { x: 40, y: 0, command: StitchCommand::Stitch },
+                StitchPoint { x: 40, y: 30, command: StitchCommand::Stitch },
+                StitchPoint { x: 40, y: 30, command: StitchCommand::End },
+            ],
+        };
+        let mut bytes = write_dst(&design).unwrap();
+        let record = (-121..=121)
+            .flat_map(|dx| (-121..=121).map(move |dy| encode_dst_record(dx, dy, DstControl::Stitch)))
+            .find(|record| record[0] == 0x1A)
+            .expect("a legal stitch record can start with 0x1A");
+        let (dx, dy) = decode_dst_delta(record[0], record[1], record[2]);
+        let end = bytes.len() - 3;
+        bytes.splice(end..end, record);
+        let loaded = read_dst(&bytes, "fallback").unwrap();
+        let last = loaded
+            .points
+            .iter()
+            .rev()
+            .find(|point| point.command.is_drawn_stitch())
+            .unwrap();
+        assert_eq!((last.x, last.y), (40 + dx, 30 + dy));
     }
 }

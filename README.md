@@ -115,7 +115,7 @@ cargo build --locked --release --bin floppy-writer
 ./target/release/floppy-writer --test-floppy ./pretend-floppy ./assets/floppy-writer-samples/*
 ```
 
-The sample designs in `assets/floppy-writer-samples` come from EmbroidePy/samples and are MIT licensed.
+The sample designs in `assets/floppy-writer-samples` were drawn for this app and are covered by the repository license.
 
 ### Local Install
 
