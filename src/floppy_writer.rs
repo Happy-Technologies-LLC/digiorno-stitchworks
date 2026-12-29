@@ -5,8 +5,8 @@ use crate::floppy::{
     DriveCatalog, DriveVolume, FormatOutcome, FormatPrompt, FsFloppyStore, SystemDriveCatalog,
     SystemFormatPrompt, WriteOutcome, assert_safe_write_target, backup_menu_files, build_write_plan,
     display_name, eligible_floppy_drives, fits_designer_hoop, floppy_candidates,
-    floppy_write_eligibility, load_design_for_writer, read_floppy_designs, rotate_to_fit_hoop,
-    write_plan_to_store,
+    floppy_format_offer, floppy_write_eligibility, load_design_for_writer, read_floppy_designs,
+    recheck_format_offer, rotate_to_fit_hoop, write_plan_to_store, FormatOffer,
 };
 use crate::formats::is_supported_design_path;
 use crate::model::Design;
@@ -204,19 +204,31 @@ impl FloppyWriterApp {
             return;
         };
         if let Err(reject) = floppy_write_eligibility(&volume) {
-            if matches!(reject, crate::floppy::DriveReject::CapacityUnknown | crate::floppy::DriveReject::NotReady)
-                && volume.kind == crate::floppy::DriveKind::Removable
-                && volume.total_bytes.is_none_or(|total| total < crate::floppy::MAX_FLOPPY_BYTES)
-            {
-                self.dialog = Dialog::Format {
-                    letter: volume.letter,
-                };
-                return;
+            match floppy_format_offer(&volume) {
+                FormatOffer::Allowed => {
+                    self.dialog = Dialog::Format {
+                        letter: volume.letter,
+                    };
+                }
+                FormatOffer::InsertDisk => {
+                    self.dialog = Dialog::Message {
+                        title: "Put a disk in".to_owned(),
+                        body: "Put a floppy disk in the drive, then try again.".to_owned(),
+                    };
+                }
+                FormatOffer::AlreadyFormatted => {
+                    self.dialog = Dialog::Message {
+                        title: "Cannot write to that drive".to_owned(),
+                        body: reject.message(),
+                    };
+                }
+                FormatOffer::Refused(format_reject) => {
+                    self.dialog = Dialog::Message {
+                        title: "Cannot write to that drive".to_owned(),
+                        body: format_reject.message(),
+                    };
+                }
             }
-            self.dialog = Dialog::Message {
-                title: "Cannot write to that drive".to_owned(),
-                body: reject.message(),
-            };
             return;
         }
         if let Err(err) = assert_safe_write_target(&volume) {
@@ -553,19 +565,46 @@ impl FloppyWriterApp {
                         ui.label("Formatting erases the disk. This app will not format unless you choose it.");
                         ui.horizontal(|ui| {
                             if ui.button("Open the format window").clicked() {
-                                match self.formatter.prompt_format(letter) {
-                                    Ok(FormatOutcome::Formatted) => {
+                                match recheck_format_offer(self.catalog.as_ref(), letter) {
+                                    Ok(FormatOffer::Allowed) => {
+                                        match self.formatter.prompt_format(letter) {
+                                            Ok(FormatOutcome::Formatted) => {
+                                                self.dialog = Dialog::None;
+                                                self.refresh_drives();
+                                                self.status = "The disk was formatted. You can write now.".to_owned();
+                                            }
+                                            Ok(FormatOutcome::Cancelled) => {
+                                                self.dialog = Dialog::None;
+                                                self.status = "The disk was not formatted.".to_owned();
+                                            }
+                                            Err(err) => {
+                                                self.dialog = Dialog::Message {
+                                                    title: "Could not format".to_owned(),
+                                                    body: format!("{err:#}"),
+                                                };
+                                            }
+                                        }
+                                    }
+                                    Ok(FormatOffer::InsertDisk) => {
+                                        self.dialog = Dialog::Message {
+                                            title: "Put a disk in".to_owned(),
+                                            body: "Put a floppy disk in the drive, then try again.".to_owned(),
+                                        };
+                                    }
+                                    Ok(FormatOffer::AlreadyFormatted) => {
                                         self.dialog = Dialog::None;
                                         self.refresh_drives();
-                                        self.status = "The disk was formatted. You can write now.".to_owned();
+                                        self.status = "The disk is ready. You can write now.".to_owned();
                                     }
-                                    Ok(FormatOutcome::Cancelled) => {
-                                        self.dialog = Dialog::None;
-                                        self.status = "The disk was not formatted.".to_owned();
+                                    Ok(FormatOffer::Refused(reject)) => {
+                                        self.dialog = Dialog::Message {
+                                            title: "Cannot format that drive".to_owned(),
+                                            body: reject.message(),
+                                        };
                                     }
                                     Err(err) => {
                                         self.dialog = Dialog::Message {
-                                            title: "Could not format".to_owned(),
+                                            title: "Could not check the drive".to_owned(),
                                             body: format!("{err:#}"),
                                         };
                                     }

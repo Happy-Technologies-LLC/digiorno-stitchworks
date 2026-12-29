@@ -35,7 +35,12 @@ pub struct DriveVolume {
     pub kind: DriveKind,
     pub total_bytes: Option<u64>,
     pub free_bytes: Option<u64>,
+    /// True when the filesystem can be queried. False for empty, unformatted, or unreadable media.
     pub ready: bool,
+    /// True only when the drive positively reports that media is present.
+    pub media_present: bool,
+    /// True only when the drive positively reports that no disk is inserted.
+    pub media_absent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +102,8 @@ impl DriveReject {
             ),
             Self::NotReady => "Put a floppy disk in the drive, then try again.".to_owned(),
             Self::CapacityUnknown => {
-                "This disk needs to be formatted before it can be used.".to_owned()
+                "This drive could not be confirmed as a floppy. Nothing was written or formatted."
+                    .to_owned()
             }
         }
     }
@@ -108,7 +114,7 @@ pub fn floppy_write_eligibility(volume: &DriveVolume) -> Result<(), DriveReject>
     if volume.kind != DriveKind::Removable {
         return Err(DriveReject::NotRemovable);
     }
-    if !volume.ready {
+    if volume.media_absent || !volume.ready {
         return Err(DriveReject::NotReady);
     }
     match volume.total_bytes {
@@ -126,17 +132,69 @@ pub fn eligible_floppy_drives(volumes: &[DriveVolume]) -> Vec<DriveVolume> {
         .collect()
 }
 
-/// Removable volumes that look like a floppy, including unformatted ones that still need the format dialog.
+/// Removable volumes that are empty floppy drives, or positively identified as floppy-sized.
+/// Unknown capacity is excluded so a card reader or locked USB stick is never treated as a floppy.
 pub fn floppy_candidates(volumes: &[DriveVolume]) -> Vec<DriveVolume> {
     volumes
         .iter()
         .filter(|volume| volume.kind == DriveKind::Removable)
-        .filter(|volume| match volume.total_bytes {
-            Some(total) => total < MAX_FLOPPY_BYTES,
-            None => true,
+        .filter(|volume| {
+            if volume.media_absent {
+                return true;
+            }
+            volume.media_present
+                && matches!(volume.total_bytes, Some(total) if total > 0 && total < MAX_FLOPPY_BYTES)
         })
         .cloned()
         .collect()
+}
+
+/// What the app should do before writing, including whether the format dialog is allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatOffer {
+    Allowed,
+    InsertDisk,
+    AlreadyFormatted,
+    Refused(DriveReject),
+}
+
+/// Offer the Windows format dialog only for a removable, floppy-sized device with media present
+/// and an unreadable or unformatted filesystem. Unknown capacity or device type fails closed.
+pub fn floppy_format_offer(volume: &DriveVolume) -> FormatOffer {
+    if volume.kind != DriveKind::Removable {
+        return FormatOffer::Refused(DriveReject::NotRemovable);
+    }
+    if volume.media_absent {
+        return FormatOffer::InsertDisk;
+    }
+    if !volume.media_present {
+        return FormatOffer::Refused(DriveReject::CapacityUnknown);
+    }
+    match volume.total_bytes {
+        Some(total) if total >= MAX_FLOPPY_BYTES => {
+            FormatOffer::Refused(DriveReject::TooLarge { total_bytes: total })
+        }
+        Some(total) if total > 0 && total < MAX_FLOPPY_BYTES => {
+            if volume.ready {
+                FormatOffer::AlreadyFormatted
+            } else {
+                FormatOffer::Allowed
+            }
+        }
+        _ => FormatOffer::Refused(DriveReject::CapacityUnknown),
+    }
+}
+
+/// Re-read one drive from the catalog immediately before a format prompt.
+pub fn recheck_format_offer(
+    catalog: &dyn DriveCatalog,
+    letter: char,
+) -> Result<FormatOffer> {
+    let volumes = catalog.list_volumes()?;
+    let Some(volume) = volumes.into_iter().find(|volume| volume.letter == letter) else {
+        return Ok(FormatOffer::InsertDisk);
+    };
+    Ok(floppy_format_offer(&volume))
 }
 
 #[derive(Debug, Clone)]
@@ -654,10 +712,18 @@ fn list_system_volumes() -> Result<Vec<DriveVolume>> {
                 &mut free,
             )
         };
-        let (ready, total_bytes, free_bytes) = if ok != 0 {
-            (true, Some(total), Some(free))
+        let fs_error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        let (ready, media_present, media_absent, total_bytes, free_bytes) = if ok != 0 {
+            (true, true, false, Some(total), Some(free))
         } else {
-            (false, probe_volume_length(letter), None)
+            let probe = probe_drive_geometry(letter);
+            if let Some(capacity) = probe.capacity {
+                (false, true, false, Some(capacity), None)
+            } else if probe.media_absent || is_no_media_error(fs_error) {
+                (false, false, true, None, None)
+            } else {
+                (false, false, false, None, None)
+            }
         };
         volumes.push(DriveVolume {
             letter,
@@ -666,39 +732,101 @@ fn list_system_volumes() -> Result<Vec<DriveVolume>> {
             total_bytes,
             free_bytes,
             ready,
+            media_present,
+            media_absent,
         });
     }
     Ok(volumes)
 }
 
 #[cfg(windows)]
-fn probe_volume_length(letter: char) -> Option<u64> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
+struct GeometryProbe {
+    capacity: Option<u64>,
+    media_absent: bool,
+}
+
+/// Identify media with a zero-access handle and drive geometry. A standard user can do this;
+/// opening `\\.\X:` for read, or `IOCTL_DISK_GET_LENGTH_INFO`, often fails with access denied.
+#[cfg(windows)]
+fn probe_drive_geometry(letter: char) -> GeometryProbe {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
     use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::IOCTL_DISK_GET_LENGTH_INFO;
+    use windows_sys::Win32::System::Ioctl::{DISK_GEOMETRY, IOCTL_DISK_GET_DRIVE_GEOMETRY};
 
     let path = format!("\\\\.\\{letter}:");
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(0)
-        .open(&path)
-        .ok()?;
-    let mut length = 0u64;
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return GeometryProbe {
+            capacity: None,
+            media_absent: is_no_media_error(unsafe { GetLastError() }),
+        };
+    }
+
+    let mut geometry = DISK_GEOMETRY {
+        Cylinders: 0,
+        MediaType: 0,
+        TracksPerCylinder: 0,
+        SectorsPerTrack: 0,
+        BytesPerSector: 0,
+    };
     let mut returned = 0u32;
     let ok = unsafe {
         DeviceIoControl(
-            file.as_raw_handle() as _,
-            IOCTL_DISK_GET_LENGTH_INFO,
+            handle,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY,
             std::ptr::null(),
             0,
-            (&mut length as *mut u64).cast(),
-            std::mem::size_of::<u64>() as u32,
+            (&mut geometry as *mut DISK_GEOMETRY).cast(),
+            std::mem::size_of::<DISK_GEOMETRY>() as u32,
             &mut returned,
             std::ptr::null_mut(),
         )
     };
-    (ok != 0 && length > 0).then_some(length)
+    let error = unsafe { GetLastError() };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        return GeometryProbe {
+            capacity: None,
+            media_absent: is_no_media_error(error),
+        };
+    }
+    GeometryProbe {
+        capacity: geometry_capacity(&geometry),
+        media_absent: false,
+    }
+}
+
+#[cfg(windows)]
+fn geometry_capacity(geometry: &windows_sys::Win32::System::Ioctl::DISK_GEOMETRY) -> Option<u64> {
+    let cylinders = u64::try_from(geometry.Cylinders).ok()?;
+    let capacity = cylinders
+        .checked_mul(u64::from(geometry.TracksPerCylinder))?
+        .checked_mul(u64::from(geometry.SectorsPerTrack))?
+        .checked_mul(u64::from(geometry.BytesPerSector))?;
+    (capacity > 0).then_some(capacity)
+}
+
+#[cfg(windows)]
+fn is_no_media_error(error: u32) -> bool {
+    const ERROR_NOT_READY: u32 = 21;
+    const ERROR_NO_MEDIA_IN_DRIVE: u32 = 1112;
+    error == ERROR_NOT_READY || error == ERROR_NO_MEDIA_IN_DRIVE
 }
 
 #[cfg(windows)]
@@ -758,6 +886,21 @@ mod tests {
             total_bytes: total,
             free_bytes: total,
             ready,
+            media_present: ready || total.is_some(),
+            media_absent: !ready && total.is_none(),
+        }
+    }
+
+    fn unknown_removable(letter: char) -> DriveVolume {
+        DriveVolume {
+            letter,
+            root: PathBuf::from(format!("{letter}:\\")),
+            kind: DriveKind::Removable,
+            total_bytes: None,
+            free_bytes: None,
+            ready: false,
+            media_present: false,
+            media_absent: false,
         }
     }
 
@@ -913,5 +1056,75 @@ mod tests {
         assert_eq!(parse_design_file_name("des02_06.shv"), Some((2, 6)));
         assert_eq!(parse_design_file_name("DES01_36.SHV"), Some((1, 36)));
         assert_eq!(parse_design_file_name("MENU_01.MHV"), None);
+    }
+
+    #[test]
+    fn unknown_capacity_is_not_a_floppy_candidate_and_cannot_be_formatted() {
+        let unknown = unknown_removable('E');
+        assert!(floppy_candidates(&[unknown.clone()]).is_empty());
+        assert_eq!(
+            floppy_format_offer(&unknown),
+            FormatOffer::Refused(DriveReject::CapacityUnknown)
+        );
+    }
+
+    #[test]
+    fn empty_drive_asks_for_a_disk_and_does_not_offer_format() {
+        let empty = volume('A', DriveKind::Removable, None, false);
+        assert_eq!(floppy_candidates(&[empty.clone()]).len(), 1);
+        assert_eq!(floppy_format_offer(&empty), FormatOffer::InsertDisk);
+        assert!(matches!(
+            floppy_write_eligibility(&empty),
+            Err(DriveReject::NotReady)
+        ));
+    }
+
+    #[test]
+    fn unformatted_floppy_sized_media_may_be_formatted() {
+        let floppy = volume('A', DriveKind::Removable, Some(1_457_664), false);
+        assert_eq!(floppy_format_offer(&floppy), FormatOffer::Allowed);
+    }
+
+    #[test]
+    fn large_or_unknown_drives_are_refused_for_format() {
+        let usb = volume('E', DriveKind::Removable, Some(16_000_000_000), false);
+        assert!(floppy_candidates(&[usb.clone()]).is_empty());
+        assert!(matches!(
+            floppy_format_offer(&usb),
+            FormatOffer::Refused(DriveReject::TooLarge { .. })
+        ));
+        let disk = volume('C', DriveKind::Fixed, Some(1_457_664), false);
+        assert_eq!(
+            floppy_format_offer(&disk),
+            FormatOffer::Refused(DriveReject::NotRemovable)
+        );
+    }
+
+    #[test]
+    fn format_offer_is_rechecked_from_the_catalog() {
+        let catalog = FakeCatalog {
+            volumes: vec![unknown_removable('E')],
+        };
+        assert_eq!(
+            recheck_format_offer(&catalog, 'E').unwrap(),
+            FormatOffer::Refused(DriveReject::CapacityUnknown)
+        );
+        let empty = FakeCatalog {
+            volumes: vec![volume('A', DriveKind::Removable, None, false)],
+        };
+        assert_eq!(
+            recheck_format_offer(&empty, 'A').unwrap(),
+            FormatOffer::InsertDisk
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_geometry_is_readable_with_a_zero_access_handle() {
+        let probe = probe_drive_geometry('C');
+        assert!(
+            probe.capacity.is_some_and(|bytes| bytes > MAX_FLOPPY_BYTES),
+            "drive geometry should identify a non-floppy disk without a read handle"
+        );
     }
 }
