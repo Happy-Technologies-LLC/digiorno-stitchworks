@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v6
       - name: Test
         # Full --lib includes an unrelated updater test that fails on macOS.
-        run: cargo test --locked --lib floppy::
+        run: "cargo test --locked --lib floppy::"
       - name: Build floppy-writer
         run: cargo build --locked --release --bin floppy-writer
       - name: Package macOS build
