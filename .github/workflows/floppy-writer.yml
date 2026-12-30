@@ -18,9 +18,17 @@ jobs:
         run: cargo build --locked --release --bin floppy-writer
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-      - name: Upload floppy-writer.exe
+      - name: Package Windows build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/samples | Out-Null
+          Copy-Item target/release/floppy-writer.exe dist/floppy-writer.exe
+          Copy-Item assets/floppy-writer-samples/* dist/samples/
+          Copy-Item README.md dist/README.md
+          Compress-Archive -Path dist/* -DestinationPath floppy-writer-windows.zip
+      - name: Upload floppy-writer Windows build
         uses: actions/upload-artifact@v4
         with:
           name: floppy-writer-windows
-          path: target/release/floppy-writer.exe
+          path: floppy-writer-windows.zip
           if-no-files-found: error

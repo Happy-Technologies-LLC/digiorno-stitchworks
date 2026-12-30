@@ -55,7 +55,7 @@ This repository builds three user-facing binaries plus a compatibility CLI entry
 - `designer1-cli`: CLI-only entrypoint for design conversion, validation, preview, and disk export
 - `designer1-gui`: GUI-only entrypoint
 - `designer1-gotek`: lower-level Gotek and FAT12 image management CLI
-- `floppy-writer`: one-screen Windows app that writes selected designs to a Designer 1 floppy
+- `floppy-writer`: one-screen app that writes selected designs to a Designer 1 floppy. Windows is the normal sewing-PC build. A macOS build is provided so the owner can try the same screens in test mode.
 
 ## Build
 
@@ -79,6 +79,43 @@ cargo run --bin designer1-cli -- --help
 cargo run --bin designer1-gui
 cargo run --bin designer1-gotek -- --help
 ```
+
+### Floppy Writer
+
+Normal use writes only to a removable floppy under 1.5 MB:
+
+```bash
+cargo run --bin floppy-writer
+```
+
+Test mode is off unless `--test-floppy` is given. A folder then acts as a pretend floppy, using the same read, write, backup, replace, and verify steps. Real drives are not listed.
+
+```bash
+cargo run --bin floppy-writer -- --test-floppy ./pretend-floppy
+cargo run --bin floppy-writer -- --test-floppy ./pretend-floppy --test-disk empty
+cargo run --bin floppy-writer -- --test-floppy ./pretend-floppy --test-disk full
+cargo run --bin floppy-writer -- --test-floppy ./pretend-floppy --test-disk over-limit
+cargo run --bin floppy-writer -- --test-floppy ./pretend-floppy --test-disk unformatted
+```
+
+On macOS, unzip the CI artifact and double-click `Start-Test-Mode.command`. That opens test mode with the sample designs. Or run:
+
+```bash
+chmod +x floppy-writer
+./floppy-writer --test-floppy ./pretend-floppy ./samples/*
+```
+
+If macOS blocks the unsigned build, allow it in System Settings → Privacy & Security, or run `xattr -d com.apple.quarantine floppy-writer`.
+
+To build locally on an Apple Silicon Mac:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+cargo build --locked --release --bin floppy-writer
+./target/release/floppy-writer --test-floppy ./pretend-floppy ./assets/floppy-writer-samples/*
+```
+
+The sample designs in `assets/floppy-writer-samples` were drawn for this app and are covered by the repository license.
 
 ### Local Install
 

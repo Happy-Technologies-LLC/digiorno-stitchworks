@@ -54,7 +54,7 @@ pub enum DriveKind {
 }
 
 /// Lists volumes. Tests inject a fake catalog so safety rules do not need real hardware.
-pub trait DriveCatalog {
+pub trait DriveCatalog: Send {
     fn list_volumes(&self) -> Result<Vec<DriveVolume>>;
 }
 
@@ -414,6 +414,11 @@ pub fn write_plan_to_store(
     Ok(WriteOutcome::Done)
 }
 
+/// Bytes that a new write will replace, so a fullness estimate can subtract them.
+pub fn replaceable_menu_bytes(root: &Path) -> u64 {
+    existing_menu_bytes(&FsFloppyStore::new(root)).unwrap_or(0)
+}
+
 fn existing_menu_bytes(store: &dyn FloppyStore) -> Result<u64> {
     let mut total = 0u64;
     if store.exists(Path::new(ROOT_MENU_FILE)) {
@@ -513,15 +518,44 @@ pub fn load_design_for_writer(path: &Path) -> Result<Design> {
 
 pub fn display_name(internal: &str, path: &Path) -> String {
     let trimmed = internal.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("untitled") {
+    let raw = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("untitled") {
         path.file_stem()
             .and_then(|s| s.to_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Design")
-            .to_owned()
     } else {
-        trimmed.to_owned()
+        trimmed
+    };
+    friendly_design_label(&strip_design_extension(raw))
+}
+
+fn friendly_design_label(name: &str) -> String {
+    if !(name.contains('-') || name.contains('_')) {
+        return name.to_owned();
     }
+    name.replace(['-', '_'], " ")
+        .split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn strip_design_extension(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    for ext in [
+        ".dst", ".pes", ".hus", ".vip", ".vp3", ".jef", ".exp", ".shv", ".svg", ".json",
+    ] {
+        if lower.ends_with(ext) && name.len() > ext.len() {
+            return name[..name.len() - ext.len()].trim().to_owned();
+        }
+    }
+    name.to_owned()
 }
 
 pub fn fits_designer_hoop(design: &Design) -> bool {
@@ -862,6 +896,377 @@ pub fn assert_safe_write_target(volume: &DriveVolume) -> Result<()> {
     floppy_write_eligibility(volume).map_err(|reject| anyhow::anyhow!(reject.message()))
 }
 
+/// Letter shown for the pretend floppy. Real drive letters are never used in test mode.
+pub const TEST_FLOPPY_LETTER: char = 'T';
+/// Standard 1.44 MB floppy size reported by the pretend drive.
+pub const TEST_FLOPPY_BYTES: u64 = 1_457_664;
+
+/// Simulated disk state for `--test-floppy`. Real hardware is never opened in this mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestDiskState {
+    Ready,
+    Empty,
+    Full,
+    OverLimit,
+    Unformatted,
+}
+
+impl TestDiskState {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "ready" | "formatted" => Ok(Self::Ready),
+            "empty" => Ok(Self::Empty),
+            "full" => Ok(Self::Full),
+            "over-limit" | "overlimit" => Ok(Self::OverLimit),
+            "unformatted" => Ok(Self::Unformatted),
+            other => bail!(
+                "Unknown test disk state {other:?}. Use ready, empty, full, over-limit, or unformatted."
+            ),
+        }
+    }
+}
+
+/// Parsed floppy-writer command line. Test mode stays off unless `--test-floppy` is present.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchOptions {
+    pub test_floppy: Option<PathBuf>,
+    pub test_disk: TestDiskState,
+    pub paths: Vec<PathBuf>,
+    pub help: bool,
+    /// Optional UI scale for checking the screens at 125% or 150%.
+    pub zoom: Option<f32>,
+    /// Optional window size, as WIDTHxHEIGHT, for checking small laptop screens.
+    pub window_size: Option<(f32, f32)>,
+}
+
+pub fn parse_floppy_writer_args<I, S>(args: I) -> Result<LaunchOptions>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut test_floppy = None;
+    let mut test_disk = TestDiskState::Ready;
+    let mut saw_test_disk = false;
+    let mut paths = Vec::new();
+    let mut help = false;
+    let mut zoom = None;
+    let mut window_size = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let text = arg.as_ref().to_string_lossy();
+        match text.as_ref() {
+            "-h" | "--help" => help = true,
+            "--size" => {
+                let Some(value) = args.next() else {
+                    bail!("--size needs WIDTHxHEIGHT, such as 1280x720.");
+                };
+                let text = value.as_ref().to_string_lossy();
+                let Some((width, height)) = text.split_once(['x', 'X']) else {
+                    bail!("--size needs WIDTHxHEIGHT, such as 1280x720.");
+                };
+                let width: f32 = width
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--size needs WIDTHxHEIGHT, such as 1280x720."))?;
+                let height: f32 = height
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--size needs WIDTHxHEIGHT, such as 1280x720."))?;
+                if width < 640.0 || height < 480.0 {
+                    bail!("--size must be at least 640x480.");
+                }
+                window_size = Some((width, height));
+            }
+            "--zoom" => {
+                let Some(value) = args.next() else {
+                    bail!("--zoom needs a number such as 1.25 or 1.5.");
+                };
+                let parsed: f32 = value
+                    .as_ref()
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--zoom needs a number such as 1.25 or 1.5."))?;
+                if !(1.0..=2.0).contains(&parsed) {
+                    bail!("--zoom must be between 1.0 and 2.0.");
+                }
+                zoom = Some(parsed);
+            }
+            "--test-floppy" => {
+                let Some(folder) = args.next() else {
+                    bail!("--test-floppy needs a folder path.");
+                };
+                test_floppy = Some(PathBuf::from(folder.as_ref()));
+            }
+            "--test-disk" => {
+                let Some(state) = args.next() else {
+                    bail!("--test-disk needs ready, empty, full, over-limit, or unformatted.");
+                };
+                test_disk = TestDiskState::parse(&state.as_ref().to_string_lossy())?;
+                saw_test_disk = true;
+            }
+            other if other.starts_with('-') => {
+                bail!("Unknown option {other}. Test mode starts only with --test-floppy.");
+            }
+            _ => paths.push(PathBuf::from(arg.as_ref())),
+        }
+    }
+    if saw_test_disk && test_floppy.is_none() {
+        bail!("--test-disk works only together with --test-floppy.");
+    }
+    Ok(LaunchOptions {
+        test_floppy,
+        test_disk,
+        paths,
+        help,
+        zoom,
+        window_size,
+    })
+}
+
+pub fn floppy_writer_help() -> &'static str {
+    "Designer 1 Floppy Writer\n\
+     \n\
+     floppy-writer [design files...]\n\
+     floppy-writer --test-floppy FOLDER [--test-disk ready|empty|full|over-limit|unformatted] [design files...]\n\
+     \n\
+     Test mode is off unless --test-floppy is given. The folder is a pretend floppy.\n\
+     Real drives are not used, and the real floppy safety checks stay in place for normal use.\n"
+}
+
+/// Test mode may write only inside a chosen folder, never to a drive root.
+pub fn assert_test_floppy_folder(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        bail!("Choose a folder for the pretend floppy.");
+    }
+    fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+    let canon = fs::canonicalize(path).with_context(|| format!("opening {}", path.display()))?;
+    if canon.parent().is_none() {
+        bail!("Test mode needs a folder, not a whole drive.");
+    }
+    Ok(canon)
+}
+
+/// Shared pretend-floppy state used by the test catalog and the test format prompt.
+pub struct TestFloppySession {
+    pub folder: PathBuf,
+    state: std::sync::Mutex<TestDiskState>,
+}
+
+impl TestFloppySession {
+    pub fn prepare(folder: impl Into<PathBuf>, state: TestDiskState) -> Result<std::sync::Arc<Self>> {
+        let folder = assert_test_floppy_folder(&folder.into())?;
+        if state == TestDiskState::OverLimit {
+            seed_over_limit_disk(&folder)?;
+        }
+        Ok(std::sync::Arc::new(Self {
+            folder,
+            state: std::sync::Mutex::new(state),
+        }))
+    }
+
+    pub fn state(&self) -> TestDiskState {
+        *self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub fn mark_formatted(&self) -> Result<()> {
+        fs::create_dir_all(&self.folder)?;
+        *self.state.lock().unwrap_or_else(|err| err.into_inner()) = TestDiskState::Ready;
+        Ok(())
+    }
+}
+
+/// Catalog that exposes one pretend floppy and never lists real drives.
+pub struct TestDriveCatalog {
+    session: std::sync::Arc<TestFloppySession>,
+}
+
+impl TestDriveCatalog {
+    pub fn new(session: std::sync::Arc<TestFloppySession>) -> Self {
+        Self { session }
+    }
+}
+
+impl DriveCatalog for TestDriveCatalog {
+    fn list_volumes(&self) -> Result<Vec<DriveVolume>> {
+        Ok(vec![test_volume(&self.session)])
+    }
+}
+
+/// Format prompt that marks the pretend disk ready. It never opens a real drive.
+pub struct TestFormatPrompt {
+    session: std::sync::Arc<TestFloppySession>,
+}
+
+impl TestFormatPrompt {
+    pub fn new(session: std::sync::Arc<TestFloppySession>) -> Self {
+        Self { session }
+    }
+}
+
+impl FormatPrompt for TestFormatPrompt {
+    fn prompt_format(&self, letter: char) -> Result<FormatOutcome> {
+        if letter != TEST_FLOPPY_LETTER {
+            bail!("Test mode can format only the pretend floppy.");
+        }
+        self.session.mark_formatted()?;
+        Ok(FormatOutcome::Formatted)
+    }
+}
+
+fn test_volume(session: &TestFloppySession) -> DriveVolume {
+    let state = session.state();
+    match state {
+        TestDiskState::Empty => DriveVolume {
+            letter: TEST_FLOPPY_LETTER,
+            root: session.folder.clone(),
+            kind: DriveKind::Removable,
+            total_bytes: None,
+            free_bytes: None,
+            ready: false,
+            media_present: false,
+            media_absent: true,
+        },
+        TestDiskState::Unformatted => DriveVolume {
+            letter: TEST_FLOPPY_LETTER,
+            root: session.folder.clone(),
+            kind: DriveKind::Removable,
+            total_bytes: Some(TEST_FLOPPY_BYTES),
+            free_bytes: None,
+            ready: false,
+            media_present: true,
+            media_absent: false,
+        },
+        TestDiskState::Full => DriveVolume {
+            letter: TEST_FLOPPY_LETTER,
+            root: session.folder.clone(),
+            kind: DriveKind::Removable,
+            total_bytes: Some(TEST_FLOPPY_BYTES),
+            free_bytes: Some(512),
+            ready: true,
+            media_present: true,
+            media_absent: false,
+        },
+        TestDiskState::Ready | TestDiskState::OverLimit => {
+            let used = folder_bytes(&session.folder);
+            DriveVolume {
+                letter: TEST_FLOPPY_LETTER,
+                root: session.folder.clone(),
+                kind: DriveKind::Removable,
+                total_bytes: Some(TEST_FLOPPY_BYTES),
+                free_bytes: Some(TEST_FLOPPY_BYTES.saturating_sub(used)),
+                ready: true,
+                media_present: true,
+                media_absent: false,
+            }
+        }
+    }
+}
+
+fn folder_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if child.is_dir() {
+            total = total.saturating_add(folder_bytes(&child));
+        } else if let Ok(meta) = entry.metadata() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn seed_over_limit_disk(folder: &Path) -> Result<()> {
+    let design = Design {
+        name: "Test".to_owned(),
+        threads: vec![crate::model::Thread::from_parts(
+            Some("#0e5fbb".to_owned()),
+            Some("Blue".to_owned()),
+            None,
+            None,
+        )],
+        points: vec![
+            crate::model::StitchPoint {
+                x: 0,
+                y: 0,
+                command: crate::model::StitchCommand::Jump,
+            },
+            crate::model::StitchPoint {
+                x: 400,
+                y: 0,
+                command: crate::model::StitchCommand::Stitch,
+            },
+            crate::model::StitchPoint {
+                x: 400,
+                y: 400,
+                command: crate::model::StitchCommand::Stitch,
+            },
+            crate::model::StitchPoint {
+                x: 0,
+                y: 400,
+                command: crate::model::StitchCommand::Stitch,
+            },
+            crate::model::StitchPoint {
+                x: 0,
+                y: 0,
+                command: crate::model::StitchCommand::Stitch,
+            },
+        ],
+    };
+    let mut points = design.points;
+    let mut y = 40;
+    while y < 400 {
+        points.push(crate::model::StitchPoint {
+            x: 0,
+            y,
+            command: crate::model::StitchCommand::Stitch,
+        });
+        points.push(crate::model::StitchPoint {
+            x: 400,
+            y,
+            command: crate::model::StitchCommand::Stitch,
+        });
+        y += 40;
+    }
+    points.push(crate::model::StitchPoint {
+        x: 400,
+        y: 400,
+        command: crate::model::StitchCommand::End,
+    });
+    let design = Design { points, ..design };
+    let menu = folder.join("MENU_01");
+    fs::create_dir_all(&menu)?;
+    for slot in 1..=7u8 {
+        let mut named = design.clone();
+        named.name = format!("Square {slot}");
+        let bytes = crate::shv::build_shv(&named, &crate::shv::ShvOptions::default())?;
+        fs::write(menu.join(format!("DES01_{slot:02}.SHV")), &bytes)?;
+    }
+    Ok(())
+}
+
+/// Turn a technical error into a short sentence the owner can act on.
+pub fn friendly_error(err: &anyhow::Error) -> String {
+    let text = format!("{err:#}");
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("access is denied") || lower.contains("permission denied") {
+        return "The disk could not be opened. Close any other program using it and try again.".to_owned();
+    }
+    if lower.contains("not ready") || lower.contains("no disk") || lower.contains("there is no disk") {
+        return "Put a floppy disk in the drive, then try again.".to_owned();
+    }
+    if lower.contains("disk full") || lower.contains("not enough space") || lower.contains("no space") {
+        return "The disk does not have enough free space. Remove a design and try again.".to_owned();
+    }
+    if lower.contains("being used by another process") {
+        return "The disk is busy. Close other programs and try again.".to_owned();
+    }
+    text.lines()
+        .next()
+        .unwrap_or("Something went wrong. Nothing was written.")
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,6 +1453,12 @@ mod tests {
         );
         assert_eq!(display_name("  ", Path::new("Leaf.hus")), "Leaf");
         assert_eq!(display_name("Star", Path::new("ignored.dst")), "Star");
+        assert_eq!(display_name("Rose.pes", Path::new("ignored.dst")), "Rose");
+        assert_eq!(display_name("Untitled", Path::new("Heart.dst")), "Heart");
+        assert_eq!(
+            display_name("Untitled", Path::new("wide-banner.pes")),
+            "Wide Banner"
+        );
     }
 
     #[test]
@@ -1126,5 +1537,76 @@ mod tests {
             probe.capacity.is_some_and(|bytes| bytes > MAX_FLOPPY_BYTES),
             "drive geometry should identify a non-floppy disk without a read handle"
         );
+    }
+
+    #[test]
+    fn test_mode_stays_off_unless_the_flag_is_present() {
+        let parsed = parse_floppy_writer_args(["rose.pes", "leaf.dst"]).unwrap();
+        assert!(parsed.test_floppy.is_none());
+        assert_eq!(parsed.paths.len(), 2);
+        assert!(parsed.zoom.is_none());
+        let zoomed = parse_floppy_writer_args(["--zoom", "1.5", "rose.pes"]).unwrap();
+        assert_eq!(zoomed.zoom, Some(1.5));
+        let err = parse_floppy_writer_args(["--test-disk", "empty"]).unwrap_err();
+        assert!(err.to_string().contains("--test-floppy"));
+    }
+
+    #[test]
+    fn test_catalog_never_lists_a_real_drive_and_can_simulate_disk_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = TestFloppySession::prepare(dir.path().join("ready"), TestDiskState::Ready).unwrap();
+        let catalog = TestDriveCatalog::new(ready);
+        let volumes = catalog.list_volumes().unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].letter, TEST_FLOPPY_LETTER);
+        assert!(floppy_write_eligibility(&volumes[0]).is_ok());
+
+        let empty = TestFloppySession::prepare(dir.path().join("empty"), TestDiskState::Empty).unwrap();
+        let empty_volume = TestDriveCatalog::new(empty).list_volumes().unwrap().remove(0);
+        assert_eq!(floppy_format_offer(&empty_volume), FormatOffer::InsertDisk);
+
+        let full = TestFloppySession::prepare(dir.path().join("full"), TestDiskState::Full).unwrap();
+        let full_volume = TestDriveCatalog::new(full).list_volumes().unwrap().remove(0);
+        assert_eq!(full_volume.free_bytes, Some(512));
+        assert!(floppy_write_eligibility(&full_volume).is_ok());
+
+        let unformatted =
+            TestFloppySession::prepare(dir.path().join("raw"), TestDiskState::Unformatted).unwrap();
+        let raw = TestDriveCatalog::new(std::sync::Arc::clone(&unformatted))
+            .list_volumes()
+            .unwrap()
+            .remove(0);
+        assert_eq!(floppy_format_offer(&raw), FormatOffer::Allowed);
+        TestFormatPrompt::new(unformatted)
+            .prompt_format(TEST_FLOPPY_LETTER)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_mode_refuses_a_drive_root() {
+        #[cfg(windows)]
+        let root = PathBuf::from("C:\\");
+        #[cfg(not(windows))]
+        let root = PathBuf::from("/");
+        let err = assert_test_floppy_folder(&root).unwrap_err();
+        assert!(err.to_string().contains("whole drive"));
+    }
+
+    #[test]
+    fn over_limit_test_disk_opens_read_only_and_keeps_every_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let session =
+            TestFloppySession::prepare(dir.path().join("over"), TestDiskState::OverLimit).unwrap();
+        let store = FsFloppyStore::new(&session.folder);
+        let loaded = read_floppy_designs(&store).unwrap();
+        assert_eq!(loaded.designs.len(), 7);
+        assert!(loaded.read_only);
+        assert_eq!(loaded.designs[6].slot, 7);
+    }
+
+    #[test]
+    fn real_write_guard_still_rejects_a_fixed_disk() {
+        let disk = volume('C', DriveKind::Fixed, Some(1_457_664), true);
+        assert!(assert_safe_write_target(&disk).is_err());
     }
 }
